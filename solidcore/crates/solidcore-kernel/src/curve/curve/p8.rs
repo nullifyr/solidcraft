@@ -4298,6 +4298,154 @@ fn touch_is_alone_against(
     Ok(one_contact(2.0 * (2.0 * (eps - least) / kappa).sqrt()))
 }
 
+/// Not upstream (#25721): certifies that a straight curve and a C1 curved curve meeting
+/// tangentially at one end `at` of their shared tolerance stretch (`a_stretch`,
+/// `b_stretch`) bend strictly apart over that stretch.
+///
+/// Reuses the exact certified scalar B-spline `g(u) = w(u) n . (c(u) - q)` of
+/// [`touch_is_alone`]: if the certified lower bound `kappa` on `g''(u)` over every span
+/// meeting the stretch is strictly positive and finite, `g` is strictly convex across the
+/// stretch and cannot coincide with the straight curve over any interval of positive
+/// length. The certificate also checks that `g` never dips past the meeting zero on the
+/// negative side (`least >= -(eps + zero_g)`) and ends strictly past the meeting zero on
+/// the positive side at the stretch's far end (`g_far - e_far > zero_g`).
+///
+/// # Errors
+///
+/// Those of the second derivative's evaluation at `at`.
+pub(crate) fn bends_away_from_tangent_end(
+    k: &Kernel,
+    a: &Curve,
+    a_stretch: (f64, f64),
+    b: &Curve,
+    b_stretch: (f64, f64),
+    at: [f64; 2],
+) -> Result<bool> {
+    for (straight, s_stretch, curved, c_stretch, u0) in [
+        (a, a_stretch, b, b_stretch, at[1]),
+        (b, b_stretch, a, a_stretch, at[0]),
+    ] {
+        let Some(line) = StretchSpline::of(straight, s_stretch.0, s_stretch.1, false) else {
+            continue;
+        };
+        let spans = line.spans(s_stretch.0, s_stretch.1);
+        let ([span], 1) = (spans.as_slice(), line.degree) else {
+            continue;
+        };
+        let (Some((q, err_q)), Some((q1, err_q1))) = (line.point(span - 1), line.point(*span))
+        else {
+            continue;
+        };
+        let v = q1 - q;
+        let err_v = err_q + err_q1 + 2.0 * gamma(1) * v.length();
+        let v_length = v.length();
+        if !above(v_length, 2.0 * err_v) {
+            continue;
+        }
+        if bends_away_from_tangent_end_against(k, &q, err_q, v, err_v, curved, c_stretch, u0)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`bends_away_from_tangent_end`] for the line `q + s v` against `curved` over `stretch`,
+/// meeting tangentially at `u0`.
+#[allow(clippy::too_many_arguments)]
+fn bends_away_from_tangent_end_against(
+    k: &Kernel,
+    q: &Vec3,
+    err_q: f64,
+    v: Vec3,
+    err_v: f64,
+    curved: &Curve,
+    stretch: (f64, f64),
+    u0: f64,
+) -> Result<bool> {
+    let (lo, hi) = stretch;
+    let Some(spline) = StretchSpline::of(curved, lo, hi, false) else {
+        return Ok(false);
+    };
+    let p = spline.degree;
+    if p < 2 || (u0 != lo && u0 != hi) || !above(hi, lo) {
+        return Ok(false);
+    }
+    let knots = &spline.knots;
+    let c1 = knots
+        .iter()
+        .all(|&t| !(lo < t && t < hi) || knots.iter().filter(|&&s| s == t).count() < p);
+    if !c1 {
+        return Ok(false);
+    }
+    let derivs = curved.evaluate(k, u0, 2, false, false)?;
+    let unit = v * (1.0 / v.length());
+    let across = at(&derivs, 2) - unit * at(&derivs, 2).dot(unit);
+    let across_len = across.length();
+    if !above(across_len, 0.0) {
+        return Ok(false);
+    }
+    let n = across * (1.0 / across_len);
+    let Some((coef, slope, eps)) = line_offsets(&spline, q, err_q, v, err_v, n) else {
+        return Ok(false);
+    };
+    let pf = int_to_f64(p);
+    let mut kappa = f64::INFINITY;
+    let spans = spline.spans(lo, hi);
+    for &j in &spans {
+        for i in j - p..j - 1 {
+            let (Some(&u1), Some(&u2)) = (knots.get(i + 2), knots.get(i + p + 1)) else {
+                return Ok(false);
+            };
+            let Some((r, e)) = coefficient_difference(&slope, i, pf - 1.0, u2 - u1) else {
+                return Ok(false);
+            };
+            kappa = min2(kappa, r - e);
+        }
+    }
+    if !(kappa > 0.0 && kappa.is_finite()) {
+        return Ok(false);
+    }
+    let u_far = if u0 == lo { hi } else { lo };
+    let find_span = |u: f64| {
+        spans.iter().copied().find(|&j| {
+            matches!((knots.get(j), knots.get(j + 1)), (Some(&a), Some(&b)) if a <= u && u <= b)
+        })
+    };
+    let (Some(span_near), Some(span_far)) = (find_span(u0), find_span(u_far)) else {
+        return Ok(false);
+    };
+    let (Some((g0, e0)), Some((g1, e1)), Some((g_far, e_far))) = (
+        de_boor(knots, p, &coef, span_near, u0),
+        knots
+            .get(1..)
+            .and_then(|tail| de_boor(tail, p - 1, &slope, span_near - 1, u0)),
+        de_boor(knots, p, &coef, span_far, u_far),
+    ) else {
+        return Ok(false);
+    };
+    let Some((_, size_c, w_max)) = curve_speed_bound(&spline) else {
+        return Ok(false);
+    };
+    let line_size = max2(q.max_dimension(), (*q + v).max_dimension()) + err_q + err_v;
+    let zero = EFF_ZERO * (1.0 + max2(size_c, line_size)) * (1.0 + gamma(4));
+    let zero_g = (2.0 * w_max * n.length() * zero + eps) * (1.0 + gamma(4));
+    // Minimum of the quadratic lower bound (g0 - e0) + (inward_slope - e1) s + (kappa / 2) s^2
+    // over s >= 0 (moving into the stretch from u0 toward u_far): only a negative inward slope
+    // allows g to dip below g(u0) inside the stretch.
+    let inward_slope = if u_far > u0 { g1 } else { -g1 };
+    let dip = max2(e1 - inward_slope, 0.0);
+    let least = (g0 - e0) - dip * dip / (2.0 * kappa) * (1.0 + gamma(4));
+    if !(least.is_finite()
+        && eps.is_finite()
+        && zero_g.is_finite()
+        && g_far.is_finite()
+        && e_far.is_finite())
+    {
+        return Ok(false);
+    }
+    Ok(least >= -(eps + zero_g) && above(g_far - e_far, max2(g0 + e0, 0.0) + zero_g))
+}
+
 /// For [`touch_is_alone`]: a bound on the speed `|c'(u)|` of `spline` over its knots, a
 /// bound on `|c(u)|` (each coordinate) and the largest weight, or `None` (a weight not
 /// positive, or not finite). With `X = x w` the homogeneous points, `c = X / w` and

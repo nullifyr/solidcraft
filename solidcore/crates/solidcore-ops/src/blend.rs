@@ -749,7 +749,8 @@ fn blend_failure(
             return (crate::session::noted(&e, error), None);
         }
     }
-    let (kind, operation, class) = (e.kind().code(), e.operation(), e.class());
+    let (kind, operation, class, detail) =
+        (e.kind().code(), e.operation(), e.class(), e.to_string());
     let (error, edge) = match session_refusal_in(s, e, call, names) {
         Ok(r) => (r.refusal.into(), r.edge),
         // a failure the kernel states in words says what the session noted of the step too
@@ -757,7 +758,7 @@ fn blend_failure(
     };
     let error = narrowed(s, error);
     (
-        crate::session::noted_as(kind, operation, class, error),
+        crate::session::noted_as(kind, operation, class, detail, error),
         edge,
     )
 }

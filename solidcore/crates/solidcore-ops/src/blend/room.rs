@@ -60,7 +60,8 @@ fn end_room(r: kernel::EndRoom) -> EndRoom {
 /// The kernel's round refusal in `e` as an [`Error`], its vertex as `b`'s record index and its
 /// station measured from the edge's end when `reversed`; any other kernel error by its type.
 pub(crate) fn refusal(b: &Brep, e: SolidError, reversed: bool) -> Error {
-    let (kind, operation, class) = (e.kind().code(), e.operation(), e.class());
+    let (kind, operation, class, detail) =
+        (e.kind().code(), e.operation(), e.class(), e.to_string());
     let SolidError::RoundRefused { refusal, .. } = e else {
         return status(e);
     };
@@ -86,7 +87,7 @@ pub(crate) fn refusal(b: &Brep, e: SolidError, reversed: bool) -> Error {
         },
         _ => Error::Exception,
     };
-    crate::session::noted_as(kind, operation, class, typed)
+    crate::session::noted_as(kind, operation, class, detail, typed)
 }
 
 /// Whether `start` (a vertex) is the end vertex of edge `e` of `b`: `None` when it is neither

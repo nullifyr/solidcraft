@@ -170,9 +170,10 @@ fn a_kernel_failure_leaves_its_code_to_take() {
 fn a_refusal_keeps_the_kernel_code_it_came_from() {
     all_fixes();
     let _ = take_failure_code();
-    let r: Result<Result<()>> = run("refuses", |_| {
-        Ok(Err(status(SolidError::invalid_input("the routine", "no"))))
-    });
+    drop(take_failure_detail());
+    let kernel = SolidError::invalid_input("the routine", "no");
+    let words = kernel.to_string();
+    let r: Result<Result<()>> = run("refuses", move |_| Ok(Err(status(kernel))));
     assert!(matches!(r, Ok(Err(Error::Refused { .. }))));
     assert_eq!(
         take_failure_code(),
@@ -183,6 +184,8 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
             class: ErrorClass::Unclassed,
         })
     );
+    assert_eq!(take_failure_detail(), Some(words));
+    assert_eq!(take_failure_detail(), None, "taken once");
     let r: Result<Result<()>> = run("refuses itself", |_| {
         // a kernel error typed and dropped: not what the call refuses with
         drop(status(SolidError::invalid_input("the routine", "no")));
@@ -198,6 +201,7 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
             class: ErrorClass::Unclassed,
         })
     );
+    assert_eq!(take_failure_detail(), None);
     let r: Result<Result<()>> = run("refuses mesh", |_| {
         Ok(Err(Error::Mesh("uncertified fitted profile".into())))
     });

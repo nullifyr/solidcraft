@@ -503,41 +503,69 @@ thread_local! {
     /// The code of the last failed call on this thread ([`take_failure_code`]).
     static CODE: Cell<Option<FailureCode>> = const { Cell::new(None) };
     /// The last kernel error the call running on this thread typed into an [`Error`] ([`noted`]):
-    /// its kind's code, its operation, its class, and the name of the variant it became.
-    static NOTED: Cell<Option<(u16, &'static str, ErrorClass, &'static str)>> = const { Cell::new(None) };
+    /// its kind's code, its operation, its class, the name of the variant it became, and its
+    /// kernel words for [`take_failure_detail`].
+    static NOTED: std::cell::RefCell<Option<Noted>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the call running on this thread noted for a typed kernel error ([`noted`]).
+#[derive(Clone)]
+pub(crate) struct Noted {
+    kind: u16,
+    operation: &'static str,
+    class: ErrorClass,
+    typed: &'static str,
+    detail: String,
 }
 
 /// `r`, the kernel's error `e` as ops types it, noted for the call running on this thread: when
 /// the call's answer refuses with an error of `r`'s variant (`r` itself, or `r` with what the
-/// call adds to it, a point, an index), its [`FailureCode`] is `e`'s kind, operation and class, not a
-/// failure ops decided itself. Every place ops types a kernel error into an [`Error`] passes it
-/// here; outside a call it is `r`, untouched. The last note wins: a call that types two kernel
-/// errors into one variant, drops one and refuses with the other, reports the later one's code,
-/// so a call that tries and gives up something puts its earlier note back ([`note_back`]).
+/// call adds to it, a point, an index), its [`FailureCode`] is `e`'s kind, operation and class,
+/// and [`take_failure_detail`] keeps `e`'s kernel words, not a failure ops decided itself.
+/// Every place ops types a kernel error into an [`Error`] passes it here; outside a call it is
+/// `r`, untouched. The last note wins: a call that types two kernel errors into one variant,
+/// drops one and refuses with the other, reports the later one's code, so a call that tries
+/// and gives up something puts its earlier note back ([`note_back`]).
 pub(crate) fn noted(e: &SolidError, r: Error) -> Error {
-    noted_as(e.kind().code(), e.operation(), e.class(), r)
+    noted_as(e.kind().code(), e.operation(), e.class(), e.to_string(), r)
 }
 
 /// What the call running on this thread noted last ([`noted`]), for work that tries something
 /// and gives it up to put back ([`note_back`]): a refusal it returns is the one noted before.
-pub(crate) type Note = Option<(u16, &'static str, ErrorClass, &'static str)>;
+pub(crate) type Note = Option<Noted>;
 
 /// The note of the call running on this thread, to put back with [`note_back`].
 pub(crate) fn note() -> Note {
-    NOTED.try_with(Cell::get).ok().flatten()
+    NOTED.try_with(|c| c.borrow().clone()).ok().flatten()
 }
 
 /// Puts back a note taken with [`note`], forgetting what was noted since.
 pub(crate) fn note_back(n: Note) {
-    let _ = NOTED.try_with(|c| c.set(n));
+    let _ = NOTED.try_with(|c| {
+        *c.borrow_mut() = n;
+    });
 }
 
-/// [`noted`] for a kernel error already taken apart: its kind's code, its operation and its
-/// class.
-pub(crate) fn noted_as(kind: u16, operation: &'static str, class: ErrorClass, r: Error) -> Error {
+/// [`noted`] for a kernel error already taken apart: its kind's code, its operation, its
+/// class, and its kernel words.
+pub(crate) fn noted_as(
+    kind: u16,
+    operation: &'static str,
+    class: ErrorClass,
+    detail: String,
+    r: Error,
+) -> Error {
     if in_call() {
         // (a thread being torn down notes nothing)
-        let _ = NOTED.try_with(|n| n.set(Some((kind, operation, class, r.name()))));
+        let _ = NOTED.try_with(|n| {
+            *n.borrow_mut() = Some(Noted {
+                kind,
+                operation,
+                class,
+                typed: r.name(),
+                detail,
+            });
+        });
     }
     r
 }
@@ -808,7 +836,9 @@ fn run_with<T: Answer>(
     let snapshot = (before && hook.is_some()).then(|| written(&k, inputs));
     STOPPED.with(|d| d.set(None));
     // a kernel error an earlier call typed is not this call's
-    NOTED.with(|n| n.set(None));
+    NOTED.with(|n| {
+        *n.borrow_mut() = None;
+    });
     // this thread collects profiles: the call's alone (earlier calls on this kernel left
     // records in it, dropped here)
     #[cfg(feature = "profile")]
@@ -848,7 +878,7 @@ fn run_with<T: Answer>(
         .with(Cell::take)
         .map_or_else(|| tank.as_ref().and_then(CancelToken::out_of_fuel), |e| e.0);
     TANK.with(|t| t.replace(None));
-    let noted = NOTED.with(Cell::take);
+    let noted = NOTED.with(|n| n.borrow_mut().take());
     let mut kernel_code = None;
     let (r, fit) = match caught {
         // Cancelled during the call: no result, even one the kernel finished first, and a
@@ -902,12 +932,15 @@ fn run_with<T: Answer>(
     let why = failed.map(|e| {
         // the kernel's error the call failed with, or the one its refusal is as ops typed it
         let code = kernel_code.unwrap_or_else(|| match noted {
-            Some((kind, operation, class, typed)) if typed == e.name() => FailureCode {
-                call,
-                kind,
-                operation,
-                class,
-            },
+            Some(n) if n.typed == e.name() => {
+                DETAIL.with(|d| d.replace(Some(n.detail)));
+                FailureCode {
+                    call,
+                    kind: n.kind,
+                    operation: n.operation,
+                    class: n.class,
+                }
+            }
             _ => FailureCode::of_ops(call, &e),
         });
         CODE.with(|c| c.set(Some(code)));

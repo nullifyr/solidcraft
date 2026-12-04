@@ -2,6 +2,7 @@
 //! [`std::fmt::Display`] here is a plain statement of the variant for logs and tests.
 
 use solidcore::error::blend::BlendFailure;
+pub use solidcore::error::boolean::{PlacedEntity, RelateSide};
 pub use solidcore::error::dome::{DomeRefusal, DomeShape};
 use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
@@ -403,6 +404,18 @@ pub enum Error {
     /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
     /// that keeps or drops a face set wholesale. Status `SM_ERR`.
     LoopLeftOpen(OpenLoop),
+    /// The intersector was asked to relate an entity of one operand to a second entity when it
+    /// was already related to another (`BooleanFailure::RelateConflict`, #25721).
+    RelateConflict {
+        /// The operand `entity` is on.
+        side: RelateSide,
+        /// The entity that already has a mate.
+        entity: PlacedEntity,
+        /// Its existing mate on the other operand.
+        mate: PlacedEntity,
+        /// The other entity it was asked to be related to.
+        asked: PlacedEntity,
+    },
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -664,6 +677,7 @@ impl Error {
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
+            Error::RelateConflict { .. } => "RelateConflict",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -1443,6 +1457,16 @@ impl std::fmt::Display for Error {
             Error::LoopLeftOpen(_) => f.write_str(
                 solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
             ),
+            Error::RelateConflict {
+                side,
+                entity,
+                mate,
+                asked,
+            } => write!(
+                f,
+                "relating the operands' entities failed: {entity} of {side} is related to {mate} \
+                 and was asked for {asked}: another entity is already related to the other one"
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -1523,8 +1547,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// keeps the kernel's [`FailureCode`].
 #[must_use]
 pub fn status(e: SolidError) -> Error {
-    let (kind, operation, class) = (e.kind(), e.operation(), e.class());
-    crate::session::noted_as(kind.code(), operation, class, typed(e))
+    let (kind, operation, class, detail) = (e.kind(), e.operation(), e.class(), e.to_string());
+    crate::session::noted_as(kind.code(), operation, class, detail, typed(e))
 }
 
 /// [`status`]'s typing of the kernel error `e`.
@@ -1600,6 +1624,27 @@ fn typed(e: SolidError) -> Error {
                     edge: edge.index(),
                     in_other,
                 }),
+                _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
+            }
+        }
+        // a relate conflict in the topology intersector (#25721): carry its cause and placed entities
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::RelateConflict { .. })
+        ) =>
+        {
+            match e.boolean_failure() {
+                Some(&BooleanFailure::RelateConflict {
+                    side,
+                    entity,
+                    mate,
+                    asked,
+                }) => Error::RelateConflict {
+                    side,
+                    entity,
+                    mate,
+                    asked,
+                },
                 _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
             }
         }
@@ -1683,5 +1728,33 @@ mod datum_tests {
                 why: DevelopFailure::NotExactClass,
             })
         );
+    }
+
+    #[test]
+    fn a_relate_conflict_arrives_typed() {
+        use super::{PlacedEntity, RelateSide};
+        use solidcore::math::Point3;
+        let entity = PlacedEntity::Edge(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0));
+        let mate = PlacedEntity::Edge(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 1e-8, 0.0));
+        let asked = PlacedEntity::Edge(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 2e-8, 0.0));
+        let e = solidcore::SolidError::boolean_relate_conflict(
+            "boolean::topology_intersector::p1::relate",
+            RelateSide::Brep,
+            entity,
+            mate,
+            asked,
+        );
+        let typed = status(e);
+        assert_eq!(
+            typed,
+            Error::RelateConflict {
+                side: RelateSide::Brep,
+                entity,
+                mate,
+                asked,
+            }
+        );
+        let text = typed.to_string();
+        assert!(text.contains("another entity is already related"), "{text}");
     }
 }

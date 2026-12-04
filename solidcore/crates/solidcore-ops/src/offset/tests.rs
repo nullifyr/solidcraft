@@ -9771,3 +9771,250 @@ fn trim_neighbours_batch_defeature_translates_pending_feature_ids() {
         volume(&sharp)
     );
 }
+
+/// #25721 (seed 223): a 40 x 25 plate closed on its left by a half circle (centre (0, 12.5),
+/// r 12.5), extruded 22.5, with a 7.5 x 10 x 12.5 box joined over its curved end at
+/// x in [-12.5, -5], y in [2.5, 12.5], z in [0, 12.5] (so the box's left face x = -12.5 touches
+/// the half cylinder along y = 12.5), shelled 1.0 mm inward with the box's face y = 2.5 open.
+///
+/// At t = 1.0 the box's inner wall x = -11.5 is tangent to the half cylinder's inset r = 11.5
+/// along y = 12.5, so their top edges on the roof inset z = 11.5 leave (-11.5, 12.5, 11.5)
+/// tangentially and part inside both edges. Previously `intersect_wire_lamina_edges` joined them
+/// over the ~1 um tolerance band, causing a `RelateConflict` (reported as bare status 1001)
+/// when the roof merged.
+///
+/// Analytic closed form (same derivation as kernel case
+/// `shell/25721-shell-d-plate-with-box-at-its-arc-tangent-side`):
+/// V = 5386.064975149844 mm^3, A = 10818.86224570732 mm^2.
+#[test]
+fn a_d_plate_with_a_tangent_box_shells_at_1_mm() {
+    use crate::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    all_fixes();
+
+    let d_plate = {
+        let pts = [[0.0, 0.0], [40.0, 0.0], [40.0, 25.0], [0.0, 25.0]];
+        let mut segs: Vec<Seg2> = pts
+            .windows(2)
+            .map(|w| Seg2::Line {
+                a: Vec2::new(w[0][0], w[0][1]),
+                b: Vec2::new(w[1][0], w[1][1]),
+            })
+            .collect();
+        segs.push(Seg2::Arc {
+            center: Vec2::new(0.0, 12.5),
+            radius: 12.5,
+            start: PI / 2.0,
+            sweep: PI,
+        });
+        extrude_planar_regions(
+            &Plane::XY,
+            &[Region2 {
+                outer: Loop2 { segs },
+                holes: vec![],
+            }],
+            0.0,
+            22.5,
+        )
+        .unwrap()
+    };
+    let box_body = make_box([-12.5, 2.5, 0.0], [7.5, 10.0, 12.5]).unwrap();
+    let joined = crate::boolean::boolean(d_plate, box_body, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+
+    let o = order(&joined);
+    let open = (0..o.faces.len())
+        .find(|&i| {
+            joined
+                .face_distances(&o, i, &[[-10.0, 2.5, 6.25]])
+                .unwrap()[0]
+                .is_some_and(|d| d < 1e-6)
+        })
+        .unwrap();
+
+    shell(&joined, &o, &[open], -1.0).unwrap();
+    assert!(joined.is_manifold_solid().unwrap());
+    let report = joined.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+
+    // Closed-form volume and area for t = 1.0, R = 12.5, r = 11.5:
+    let g = |a: f64, x: f64| 0.5 * (x * (a * a - x * x).sqrt() + a * a * (x / a).asin());
+    let big_r = 12.5_f64;
+    let t = 1.0_f64;
+    let r = big_r - t;
+    let d_area = 40.0 * 25.0 + 0.5 * PI * big_r * big_r;
+    let q_area = 50.0 - (g(big_r, -7.5) - g(big_r, -big_r));
+    let v0 = 22.5 * d_area + 12.5 * q_area;
+    let xa = -(r * r - 100.0).sqrt();
+    let h_area = (40.0 - t) * (25.0 - 2.0 * t) + 0.5 * PI * r * r;
+    let l_area = h_area + (10.0 * (r + xa) - (g(r, xa) - g(r, -r)));
+    let expected_volume = v0 - 10.5 * l_area - 10.0 * h_area;
+    let expected_area = (d_area + q_area)
+        + d_area
+        + q_area
+        + (40.0 + 25.0 + 40.0) * 22.5
+        + (PI * big_r * 22.5 - big_r * 10.0_f64.atan2(7.5) * 12.5)
+        + 10.0 * 12.5
+        + (62.5 - 4.0 * 10.5)
+        + (xa + 7.5) * 10.5
+        + l_area
+        + h_area
+        + (l_area - h_area)
+        + 10.5 * (2.0 * (40.0 - t) + (25.0 - 2.0 * t) + r * PI / 2.0 + r * (-xa / r).asin() + 10.0)
+        + 10.0 * (2.0 * (40.0 - t) + (25.0 - 2.0 * t) + PI * r);
+
+    let got_v = volume(&joined);
+    let got_a = joined.area(1e-8).unwrap();
+    assert!(
+        rel(got_v, expected_volume) < 1e-8,
+        "volume: got {got_v}, expected {expected_volume}"
+    );
+    assert!(
+        rel(got_a, expected_area) < 1e-8,
+        "area: got {got_a}, expected {expected_area}"
+    );
+}
+
+/// #25721 (seed 198): a 5 mm notched plate with r = 3 rounds shelled 2 mm open at the top,
+/// where the top round's inset starts at z = 2 (the floor's inset). A refusal must never arrive
+/// as a bare `Error::Status(_)` and must preserve `session::take_failure_detail()`.
+#[test]
+fn a_notched_plate_shelled_at_zero_wall_height_names_its_cause() {
+    use crate::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    all_fixes();
+
+    let cx = 7.8125_f64;
+    let cy = 18.75_f64;
+    let r = 20.3125_f64;
+    let start_ang = (37.5 - cy).atan2(0.0 - cx);
+    let end_ang = (0.0 - cy).atan2(0.0 - cx);
+    let sweep = (end_ang - start_ang).rem_euclid(2.0 * PI);
+    let pts = [
+        [0.0, 0.0],
+        [42.5, 0.0],
+        [42.5, 37.5],
+        [25.0, 37.5],
+        [25.0, 20.0],
+        [12.5, 20.0],
+        [12.5, 37.5],
+        [0.0, 37.5],
+    ];
+    let mut segs: Vec<Seg2> = pts
+        .windows(2)
+        .map(|w| Seg2::Line {
+            a: Vec2::new(w[0][0], w[0][1]),
+            b: Vec2::new(w[1][0], w[1][1]),
+        })
+        .collect();
+    segs.push(Seg2::Arc {
+        center: Vec2::new(cx, cy),
+        radius: r,
+        start: start_ang,
+        sweep,
+    });
+    let b = extrude_planar_regions(
+        &Plane::XY,
+        &[Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        }],
+        0.0,
+        5.0,
+    )
+    .unwrap();
+    let edges = [
+        edge_at(&b, [33.75, 37.5, 5.0]),
+        edge_at(&b, [0.0, 0.0, 2.5]),
+        edge_at(&b, [12.5, 37.5, 2.5]),
+    ];
+    blend(&b, Blend::Round, &edges, &[3.0, 3.0, 3.0], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    let top_face = (0..o.faces.len())
+        .find(|&i| {
+            b.face_distances(&o, i, &[[15.82868276149704, 16.86098578883235, 5.0]])
+                .unwrap()[0]
+                .is_some_and(|d| d < 1e-6)
+        })
+        .unwrap();
+
+    drop(session::take_failure_detail());
+    let _ = session::take_failure_code();
+    match shell(&b, &o, &[top_face], -2.0) {
+        Ok(()) => {
+            assert!(b.is_manifold_solid().unwrap());
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        }
+        Err(err) => {
+            assert!(
+                !matches!(err, Error::Status(_)),
+                "must not refuse with a bare status: {err:?}"
+            );
+            let detail = session::take_failure_detail();
+            assert!(
+                detail.as_deref().is_some_and(|s| !s.is_empty()),
+                "refusal {err:?} must retain kernel failure detail"
+            );
+        }
+    }
+}
+
+/// #25721 / #25734: a plate closed on its left by an arc bulging 10 mm, extruded 20, with an
+/// r = 3 round on the arc bottom edge, shelled at 0.5 mm and 0.75 mm (where the cap face's
+/// floor line and round arc leave their shared corner tangentially). Both previously failed with
+/// a bare `RelateConflict` status 1001.
+#[test]
+fn a_rounded_arc_plate_shells_at_half_and_three_quarter_mm() {
+    use crate::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    all_fixes();
+
+    let cx = 8.203125_f64;
+    let cy = 16.25_f64;
+    let r = 18.203125_f64;
+    let start_ang = (32.5 - cy).atan2(0.0 - cx);
+    let end_ang = (0.0 - cy).atan2(0.0 - cx);
+    let sweep = (end_ang - start_ang).rem_euclid(2.0 * PI);
+    let pts = [[0.0, 0.0], [32.5, 0.0], [32.5, 32.5], [0.0, 32.5]];
+    let mut segs: Vec<Seg2> = pts
+        .windows(2)
+        .map(|w| Seg2::Line {
+            a: Vec2::new(w[0][0], w[0][1]),
+            b: Vec2::new(w[1][0], w[1][1]),
+        })
+        .collect();
+    segs.push(Seg2::Arc {
+        center: Vec2::new(cx, cy),
+        radius: r,
+        start: start_ang,
+        sweep,
+    });
+    let base = extrude_planar_regions(
+        &Plane::XY,
+        &[Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        }],
+        0.0,
+        20.0,
+    )
+    .unwrap();
+    let e = edge_at(&base, [-10.0, 16.25, 0.0]);
+    blend(&base, Blend::Round, &[e], &[3.0], &[], Corners::Filled).unwrap();
+
+    for wall in [0.5, 0.75] {
+        let copy = base.copy().unwrap();
+        let o = order(&copy);
+        let top_face = (0..o.faces.len())
+            .find(|&i| {
+                copy.face_distances(&o, i, &[[16.0, 16.0, 20.0]]).unwrap()[0]
+                    .is_some_and(|d| d < 1e-6)
+            })
+            .unwrap();
+        shell(&copy, &o, &[top_face], -wall).unwrap();
+        assert!(copy.is_manifold_solid().unwrap(), "wall {wall}");
+        let report = copy.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "wall {wall}: {}", report.text);
+    }
+}

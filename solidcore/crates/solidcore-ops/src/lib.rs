@@ -211,7 +211,7 @@ pub use error::ErrorClass;
 pub use error::FailureCode;
 pub use error::FitKind;
 pub use error::OffsetRefusal;
-pub use error::OpenLoop;
+pub use error::{OpenLoop, PlacedEntity, RelateSide};
 pub use error::RecordEntity;
 pub use error::Result;
 pub use error::RoomReason;

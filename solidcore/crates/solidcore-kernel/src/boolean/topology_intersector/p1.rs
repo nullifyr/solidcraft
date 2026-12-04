@@ -181,7 +181,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_FACE_LIST: usize = 1 << 16;
 
 use crate::curve::curve::p2::{Curve, CurveKind};
-use crate::curve::curve::p8::CurveIntersectOptions;
+use crate::curve::curve::p8::{bends_away_from_tangent_end, CurveIntersectOptions};
 use crate::error::boolean::{
     BooleanFailure, BooleanStage, ClassificationStep, PlacedEntity, RelateSide,
 };
@@ -192,7 +192,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ShapeMember;
 use crate::geom::solution_array::{ObjectKind, SolutionArray, SolutionObject, SolutionType};
-use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d};
+use crate::geom::tol::{are_parallel, xsect_tol_3d_from_zones, zone_tol3d};
 use crate::intersect::curve_class::p1::{src_zone_tol_3d_of, CurveClassification};
 use crate::intersect::curve_class::ClassificationInit;
 use crate::intersect::point_class::{
@@ -5042,7 +5042,7 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
         });
         geometry.set_editing_enabled(brep2, old_edit)?;
 
-        let solutions = match solved {
+        let mut solutions = match solved {
             Ok(s) => s,
             Err(e @ (SolidError::Unported { .. } | SolidError::InvalidInput { .. })) => {
                 return Err(e)
@@ -5052,6 +5052,9 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
         if solutions.is_empty() {
             continue; // No ints for this Edge.
         }
+        // Not upstream (#25721): two edges that leave a shared end vertex tangentially
+        // and part inside both edges within the tolerance band meet only at that vertex.
+        collapse_tangent_end_ranges(k, geometry, curve, &interval, tolerance, &mut solutions)?;
 
         // Construct first CurveClassification for all of pEdge.
         let mut crv_class1 = new_curve_classification(k, curve, &interval, None, tolerance)?;
@@ -5129,6 +5132,121 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
         }
     } // end for each pBrep1 edge
 
+    Ok(())
+}
+
+/// Not upstream (#25721): collapses a [`SolutionType::RangeOfValues`] solution of
+/// [`intersect_wire_lamina_edges`] between two edges that meet tangentially at a shared
+/// end vertex and part strictly inside both edges into a [`SolutionType::SingleValue`]
+/// at that shared end, when [`bends_away_from_tangent_end`] certifies that the curves
+/// bend strictly apart over the stretch.
+///
+/// Without this, merging two faces whose boundary edges leave a shared vertex
+/// tangentially joins those edges over the tiny tolerance band `[corner..V]`, creating a
+/// spurious shared edge that later causes a `RelateConflict` when the face bounded by
+/// both edges is merged.
+fn collapse_tangent_end_ranges<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    geometry: &impl IntersectorBrep<O>,
+    curve: O,
+    interval: &Extent1d,
+    tolerance: f64,
+    solutions: &mut SolutionArray<O>,
+) -> Result<()> {
+    let Some(c1) = geometry.curve(curve) else {
+        return Ok(());
+    };
+    let self_ends = [
+        c1.evaluate_point(k, interval.min())?,
+        c1.evaluate_point(k, interval.max())?,
+    ];
+    let mut range_counts: BTreeMap<O, usize> = BTreeMap::new();
+    for sol in solutions.as_slice() {
+        if sol.solution_type == SolutionType::RangeOfValues {
+            if let Some(other) = sol.objects[1] {
+                if other.class_kind() == ClassObjectKind::Edge {
+                    *range_counts.entry(other).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    if range_counts.is_empty() {
+        return Ok(());
+    }
+    for sol in solutions.as_mut_slice() {
+        if sol.solution_type != SolutionType::RangeOfValues {
+            continue;
+        }
+        let Some(other_edge) = sol.objects[1].filter(|o| o.class_kind() == ClassObjectKind::Edge)
+        else {
+            continue;
+        };
+        if range_counts.get(&other_edge).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let Some(other_curve_handle) = geometry.edge_curve(other_edge).flatten() else {
+            continue;
+        };
+        let Some(c2) = geometry.curve(other_curve_handle) else {
+            continue;
+        };
+        let Some(other_interval) = geometry.edge_interval(other_edge) else {
+            continue;
+        };
+        let Some(other_tol) = geometry.topology_tolerance(other_edge) else {
+            continue;
+        };
+        let tol = xsect_tol_3d_from_zones(k, tolerance, other_tol);
+        let other_ends = [
+            c2.evaluate_point(k, other_interval.min())?,
+            c2.evaluate_point(k, other_interval.max())?,
+        ];
+        let s = [sol.start.parameters[0], sol.start.parameters[1]];
+        let e = [sol.end.parameters[0], sol.end.parameters[1]];
+        let p1_s = c1.evaluate_point(k, s[0])?;
+        let p2_s = c2.evaluate_point(k, s[1])?;
+        let p1_e = c1.evaluate_point(k, e[0])?;
+        let p2_e = c2.evaluate_point(k, e[1])?;
+
+        let at_end = |p: Point3, ends: &[Point3; 2]| ends.iter().any(|q| p.distance(*q) <= tol);
+        let inside = |p: Point3, ends: &[Point3; 2]| ends.iter().all(|q| p.distance(*q) > tol);
+
+        let s_shared = at_end(p1_s, &self_ends) && at_end(p2_s, &other_ends);
+        let e_shared = at_end(p1_e, &self_ends) && at_end(p2_e, &other_ends);
+        let s_inside = inside(p1_s, &self_ends) && inside(p2_s, &other_ends);
+        let e_inside = inside(p1_e, &self_ends) && inside(p2_e, &other_ends);
+
+        let (near, near_p1, near_p2, far_p1, far_p2, near_is_end) = if s_shared && e_inside {
+            (s, p1_s, p2_s, p1_e, p2_e, false)
+        } else if e_shared && s_inside {
+            (e, p1_e, p2_e, p1_s, p2_s, true)
+        } else {
+            continue;
+        };
+
+        let scaled_zero = EFF_ZERO * (1.0 + max2(near_p1.max_dimension(), near_p2.max_dimension()));
+        let d_near = near_p1.distance(near_p2);
+        let d_far = far_p1.distance(far_p2);
+        if !(d_near <= tol && d_far > d_near + scaled_zero) {
+            continue;
+        }
+        let d1 = c1.evaluate(k, near[0], 1, true, true)?;
+        let d2 = c2.evaluate(k, near[1], 1, true, true)?;
+        let (Some(&t1), Some(&t2)) = (d1.get(1), d2.get(1)) else {
+            continue;
+        };
+        if !are_parallel(t1, t2, None) {
+            continue;
+        }
+        let s1 = (min2(s[0], e[0]), max2(s[0], e[0]));
+        let s2 = (min2(s[1], e[1]), max2(s[1], e[1]));
+        if bends_away_from_tangent_end(k, c1, s1, c2, s2, near)? {
+            sol.solution_type = SolutionType::SingleValue;
+            if near_is_end {
+                sol.start = sol.end;
+            }
+        }
+    }
     Ok(())
 }
 
