@@ -600,6 +600,80 @@ mod tests {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
     }
 
+    fn batch73_twisted_quadrant(sign: f64) -> Body {
+        use crate::sweep::controlled::{sweep_controlled, ControlledSweep, Piece};
+        use crate::sweep::Curve;
+
+        let points = [[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]];
+        let profile: Vec<_> = (0..4)
+            .map(|i| {
+                let [x0, y0] = points[i];
+                let [x1, y1] = points[(i + 1) % 4];
+                Curve::Line {
+                    start: [sign * x0, sign * y0, 0.0],
+                    end: [sign * x1, sign * y1, 0.0],
+                }
+            })
+            .collect();
+        let path = [Piece::Line {
+            a: [0.0, 0.0, 0.0],
+            b: [0.0, 0.0, 10.0],
+        }];
+        let laws = ControlledSweep {
+            twist: std::f64::consts::PI,
+            ..ControlledSweep::default()
+        };
+        sweep_controlled(&profile, [0.0, 0.0, 1.0], &path, &laws)
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn batch73_edge_contact_probe() {
+        use solidcore::kernel::WorkCounters;
+        use std::time::Instant;
+
+        all_fixes();
+        let case = std::env::var("BATCH73_CASE").unwrap_or_else(|_| "boxes".to_owned());
+        let route = std::env::var("BATCH73_ROUTE").unwrap_or_else(|_| "pair".to_owned());
+        eprintln!("batch73 building {case} {route}");
+        let (a, b, expected) = match case.as_str() {
+            "twisted" => (
+                batch73_twisted_quadrant(1.0),
+                batch73_twisted_quadrant(-1.0),
+                2.0 * 5.0 * 5.0 * 10.0,
+            ),
+            "cylinders" => (
+                make_cylinder([0.0, 0.0, 0.0], 5.0, 10.0).unwrap(),
+                make_cylinder([10.0, 0.0, 0.0], 5.0, 10.0).unwrap(),
+                2.0 * std::f64::consts::PI * 5.0 * 5.0 * 10.0,
+            ),
+            "boxes" => (
+                make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap(),
+                make_box([10.0, 10.0, 0.0], [10.0, 10.0, 10.0]).unwrap(),
+                2.0 * 10.0_f64.powi(3),
+            ),
+            other => panic!("unknown probe fixture {other}"),
+        };
+        eprintln!("batch73 start {case} {route} expected {expected}");
+        let start = Instant::now();
+        let (result, work) = session::counted(WorkCounters::face_pairs, || {
+            if route == "batch" {
+                union_all(vec![a, b])
+            } else {
+                boolean(a, b, BooleanOp::Union).and_then(|r| r.ok_or(Error::Empty))
+            }
+        });
+        let elapsed = start.elapsed();
+        eprintln!("batch73 join {case} {route} elapsed {elapsed:?}, face pairs {work}");
+        let body = result.unwrap();
+        eprintln!("batch73 measuring {case} {route}");
+        let volume = body.volume(1e-7).unwrap();
+        let regions = body.to_record().unwrap().0.material_regions().len();
+        eprintln!("batch73 volume {case} {route}: {volume}, expected {expected}, material regions {regions}");
+        assert!((volume - expected).abs() < 1e-4);
+    }
+
     #[test]
     fn sheets_with_no_face_give_no_result() {
         all_fixes();
