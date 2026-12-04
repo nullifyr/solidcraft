@@ -1,0 +1,13 @@
+[
+  {
+    "command": "file.insert_step",
+    "params": {
+      "path": ".pr-media/b74-out-of-span.step",
+      "reader": "solidcraft"
+    }
+  },
+  {
+    "command": "inspect.measure",
+    "params": {}
+  }
+]

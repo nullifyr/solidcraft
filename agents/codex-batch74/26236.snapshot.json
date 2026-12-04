@@ -1,0 +1,25 @@
+[
+  {
+    "command": "file.insert_step",
+    "params": {
+      "path": ".pr-media/b74-out-of-span.step",
+      "reader": "solidcraft"
+    }
+  },
+  {
+    "command": "view.apply",
+    "params": {
+      "camera": {
+        "target": [
+          20,
+          12.5,
+          6
+        ],
+        "yaw": 0.62,
+        "pitch": 0.66,
+        "distance": 65,
+        "fov": 0
+      }
+    }
+  }
+]

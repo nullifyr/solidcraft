@@ -1,0 +1,25 @@
+[
+  {
+    "command": "file.insert_step",
+    "params": {
+      "path": ".pr-media/b74-pocket-lens.step",
+      "reader": "solidcraft"
+    }
+  },
+  {
+    "command": "view.apply",
+    "params": {
+      "camera": {
+        "target": [
+          10,
+          10,
+          1
+        ],
+        "yaw": 0.62,
+        "pitch": 0.8,
+        "distance": 33,
+        "fov": 0
+      }
+    }
+  }
+]

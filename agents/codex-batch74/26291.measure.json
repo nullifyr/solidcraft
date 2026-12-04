@@ -1,0 +1,13 @@
+[
+  {
+    "command": "file.insert_step",
+    "params": {
+      "path": ".pr-media/b74-pocket-lens.step",
+      "reader": "solidcraft"
+    }
+  },
+  {
+    "command": "inspect.measure",
+    "params": {}
+  }
+]
