@@ -1,0 +1,18 @@
+78:test thin_face_tests::a_lens_thinner_than_the_tolerance_is_meshed ... ok
+79:test step_in::tests::a_pocket_whose_curved_wall_is_a_lens_between_two_arcs_imports_closed ... ok
+80:test sphere_lens_tests::projected_spherical_outline_does_not_block_a_lens_cut ... ok
+81:test boundary_network::tests::two_curves_meeting_at_both_ends_are_a_lens ... ok
+82:split lens: faces 8, volume 799.2146018366028, area 960.0785398163398, notes ["solid 'pocket': 4 edges lie off their faces' surfaces by more than 0.000001 mm: their tolerances are the gaps they have (up to 3.000e-2 mm)", "solid 'pocket': needs repair before it can be modelled: SMLib's check fails it: 7 failed tests: SmBrep::Test #59 Tolerance: Edge tolerance relative to brep tolerance (×4); SmBrep::Test #82 Tolerance: Vertex tolerance is too wide to excuse by clearance (×3)"]
+94:test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 1579 filtered out; finished in 0.20s
+97:EXIT 101
+115:checked 750 shifted trapezoid classifications
+116:test hlr::trim::batch75_doubly_periodic_trim_keeps_both_legs_and_shallow_slope ... ok
+117:test hlr::trim::tests::horizontal_periodic_rims_keep_crossings_without_segment_copies ... ok
+130:test result: ok. 109 passed; 0 failed; 2 ignored; 0 measured; 6784 filtered out; finished in 8.28s
+132:EXIT 0
+524:test paper::dxf::tests::a_sheet_of_dense_ellipses_within_the_scene_budget_is_written ... ok
+525:test paper::dxf::tests::a_sheet_of_dense_text_within_the_scene_budget_is_written ... ok
+526:records 32897, PDF 4919182 bytes, DXF Err(Invalid("DXF SPLINE entity 212334 on layer \"TEXT\": DXF file output exceeds the drawing-byte limit"))
+527:test paper::dxf::tests::batch75_pdf_outline_sheet_can_still_hit_the_dxf_byte_ceiling ... ok
+529:test result: ok. 327 passed; 0 failed; 0 ignored; 0 measured; 896 filtered out; finished in 3.72s
+531:EXIT 0
