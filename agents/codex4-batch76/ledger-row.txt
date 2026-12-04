@@ -1,0 +1,1 @@
+checkpoint | codex4 | batch76 WIP | https://github.com/nullifyr/solidcraft/tree/wip/codex4-batch76-checkpoint | 2026-12-04 | 06:51 MST. Cold replays ready. #26325 running on z97, no queued Batch 76 work. Resume from agents/codex4-batch76/CHECKPOINT.md.
