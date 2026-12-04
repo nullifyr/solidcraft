@@ -633,6 +633,11 @@ impl Assembly<'_> {
         let face = self.faces.get(fi).ok_or("face reference")?;
         let step = face.origin;
         let refuse = || format!("face #{step}: {}", unsupported("a face with several loops around its axis"));
+        // The ring torus's radius stays positive, so its physical longitude and tube angle
+        // are single-valued over each of the small hulls used below.
+        if matches!(face.surface, BSurface::Torus { major_radius, minor_radius, .. } if !(major_radius > minor_radius)) {
+            return Err(refuse());
+        }
         let d = ax.kind.winds_in();
         let across = 1 - d;
         let period_across = periods.get(across).copied().flatten();
@@ -3197,13 +3202,13 @@ fn across_hull(points: &[(Vec3, f64)], ax: &Axis, frame: &Perpendicular, tol: f6
     match ax.kind {
         Kind::Ruled | Kind::Sphere(_) => coordinate(ax.z).filter(|r| r.is_finite()),
         Kind::TorusTube => angle_box(coordinate(frame.x)?, coordinate(frame.y)?),
-        Kind::Torus { major, .. } => {
+        Kind::Torus { major, minor } if major > minor => {
             let (x, y) = (coordinate(frame.x)?, coordinate(frame.y)?);
             let x = Ivl::new(x.mig(), x.mag());
             let y = Ivl::new(y.mig(), y.mag());
             angle_box((x * x + y * y).sqrt() - Ivl::from(major), coordinate(ax.z)?)
         }
-        Kind::Revolved(_) | Kind::Iso { .. } => None,
+        Kind::Torus { .. } | Kind::Revolved(_) | Kind::Iso { .. } => None,
     }
 }
 
