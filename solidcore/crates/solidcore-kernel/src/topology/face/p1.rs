@@ -1599,7 +1599,63 @@ pub fn remove_loop(b: &mut Brep, f: FaceId, l: LoopId) -> Result<()> {
 /// `SM_ERR_NULL_POINTER` without face use; those of [`eu1::faceuse_edgeuses`];
 /// [`SolidError::Unported`] (`SmFace::Notify`).
 pub fn remove_uv_trim_curves(b: &mut Brep, f: FaceId) -> Result<()> {
-    remove_uv_trim_curves_notifying(b, f, &mut |b, op| face_notify(b, f, op))
+    remove_uv_trim_curves_notifying(b, f, &std::collections::BTreeSet::new(), &mut |b, op| {
+        face_notify(b, f, op)
+    })
+}
+
+/// Not upstream (#12063): [`remove_uv_trim_curves`], except that a trim the next use would
+/// build again as it is, changing nothing else
+/// ([`crate::topology::edgeuse::p3::trim_is_its_plane_drop`]), stays, with the drop-curve
+/// record and gaps a rebuild resets reset
+/// ([`eu1::keep_uv_trim_curve_as_rebuilt`]). Keeping such a trim is removing it and building
+/// it again at once. Upstream removes every trim of a face whose plane a cover grew, and of
+/// both faces a merge joins; a face holding many edges (a gear's cap, after every tooth) then
+/// fitted all of them again after each.
+///
+/// # Errors
+///
+/// Those of [`remove_uv_trim_curves`]; [`SolidError::Cancelled`] and
+/// [`SolidError::OutOfFuel`] from the test. Any other failure of the test removes the trim.
+pub(crate) fn remove_uv_trim_curves_but_rebuilt_alike(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+) -> Result<()> {
+    let keep = trims_rebuilt_alike(k, b, f)?;
+    remove_uv_trim_curves_notifying(b, f, &keep, &mut |b, op| face_notify(b, f, op))
+}
+
+/// Not upstream (#12063): the edge uses of `f`'s upward face use whose UV trims
+/// [`remove_uv_trim_curves_but_rebuilt_alike`] keeps.
+///
+/// # Errors
+///
+/// `SM_ERR_NULL_POINTER` without face use; those of [`eu1::faceuse_edgeuses`];
+/// [`SolidError::Cancelled`] and [`SolidError::OutOfFuel`] from the test. Any other failure
+/// of the test leaves the trim out (it is removed, as upstream).
+pub(crate) fn trims_rebuilt_alike(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+) -> Result<std::collections::BTreeSet<EdgeuseId>> {
+    let Some(fu) = fp2::upward_faceuse(b, f)? else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let mut keep = std::collections::BTreeSet::new();
+    for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+        match crate::topology::edgeuse::p3::trim_is_its_plane_drop(k, b, eu) {
+            Ok(true) => {
+                keep.insert(eu);
+            }
+            Ok(false) => {}
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(keep)
 }
 
 /// Remove UV trims with the actual face notification records, attributes and context.
@@ -1612,15 +1668,35 @@ pub fn remove_uv_trim_curves_with_notifications(
     f: FaceId,
     env: &mut crate::topology::edge::NotifyEnv<'_>,
 ) -> Result<()> {
-    remove_uv_trim_curves_notifying(b, f, &mut |b, op| {
+    remove_uv_trim_curves_notifying(b, f, &std::collections::BTreeSet::new(), &mut |b, op| {
         let this = (env.key_of)(EntityRef::Face(f));
         fp3::notify(b, f, env, None, op, [Some(this), None, None])
     })
 }
 
+/// [`remove_uv_trim_curves_with_notifications`] keeping the trims of the edge uses `keep`
+/// (from [`trims_rebuilt_alike`], which the caller runs first: the notification borrows the
+/// kernel's context), as [`remove_uv_trim_curves_but_rebuilt_alike`] keeps them.
+///
+/// # Errors
+/// Those of [`remove_uv_trim_curves_with_notifications`].
+pub(crate) fn remove_uv_trim_curves_keeping_with_notifications(
+    b: &mut Brep,
+    f: FaceId,
+    keep: &std::collections::BTreeSet<EdgeuseId>,
+    env: &mut crate::topology::edge::NotifyEnv<'_>,
+) -> Result<()> {
+    remove_uv_trim_curves_notifying(b, f, keep, &mut |b, op| {
+        let this = (env.key_of)(EntityRef::Face(f));
+        fp3::notify(b, f, env, None, op, [Some(this), None, None])
+    })
+}
+
+/// `keep`: edge uses whose trims stay ([`trims_rebuilt_alike`]).
 fn remove_uv_trim_curves_notifying(
     b: &mut Brep,
     f: FaceId,
+    keep: &std::collections::BTreeSet<EdgeuseId>,
     notify: &mut impl FnMut(&mut Brep, NotifyOperation) -> Result<()>,
 ) -> Result<()> {
     notify(b, NotifyOperation::PreEdit)?;
@@ -1637,6 +1713,10 @@ fn remove_uv_trim_curves_notifying(
         .into_error()
     })?;
     for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+        if keep.contains(&eu) {
+            eu1::keep_uv_trim_curve_as_rebuilt(b, eu)?;
+            continue;
+        }
         // status ignored upstream
         ignore_status(eu1::set_uv_trim_curve(
             b,
@@ -2036,7 +2116,7 @@ fn shrink_geometry_notifying(
     // where the trim kept the surface's parameterization (WR-700): they lie on it as
     // they did and are kept
     if !same_map {
-        remove_uv_trim_curves_notifying(b, f, notify)?;
+        remove_uv_trim_curves_notifying(b, f, &std::collections::BTreeSet::new(), notify)?;
     }
 
     // Now Trim all Curves to the face edges
@@ -4827,6 +4907,101 @@ mod seam_completion_fault_tests {
         );
         for e in b.edge_list().to_vec() {
             assert!(crate::topology::edge::is_manifold(&b, e).unwrap());
+        }
+    }
+
+    /// Not upstream (#12063): a cover grows a plane's domain and remakes its NURB
+    /// (`AdjustSTEPUVDomain`), leaving its position and scales. Of the face's trims, those its
+    /// next use would build again as they are stay, each the curve a fresh build makes, bit
+    /// for bit; a trim that is not its edge's drop is removed, as upstream removes them all.
+    /// The box's face is four lines, the cylinder's cap one circle (a projected B-spline); a
+    /// primitive's own trims, attached as it builds the body, are no drops, and go too.
+    #[test]
+    fn a_grown_plane_keeps_the_trims_a_rebuild_makes_alike() {
+        use crate::geom::content::{Content, ContentId, Digest};
+        use crate::kernel::{Kernel, KernelOptions};
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        let digest = |c: &Curve| -> Option<ContentId> {
+            let mut d = Digest::new();
+            c.content(&mut d)?;
+            Some(d.finish())
+        };
+        let trim_of =
+            |b: &Brep, eu: EdgeuseId| eu1::uv_trim_curve(b, eu).unwrap().0.and_then(|c| digest(c));
+        let mut k = Kernel::new(&KernelOptions::default());
+        let bodies = [
+            create_box(&mut k, Point3::new(1.0, 2.0, 3.0), 4.0, 5.0, 6.0).unwrap(),
+            create_cylinder(&mut k, Point3::new(-1.0, 0.5, 2.0), 3.0, 7.0).unwrap(),
+        ];
+        for (body, mut b) in bodies.into_iter().enumerate() {
+            let f = *b
+                .face_list()
+                .iter()
+                .find(|&&f| {
+                    matches!(
+                        b.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                        Some(SurfaceKind::Plane(_))
+                    )
+                })
+                .unwrap();
+            let fu = fp2::upward_faceuse(&b, f).unwrap().unwrap();
+            let eus = eu1::faceuse_edgeuses(&b, fu, false, None).unwrap();
+            assert_eq!(eus.len(), [4, 1][body]);
+            // the primitive's own trims are no drops: the next use builds them
+            remove_uv_trim_curves(&mut b, f).unwrap();
+            for &eu in &eus {
+                eu3::get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
+            }
+            // the cover's edit: the domain three times as wide each way
+            let surface = b.face_mut(f).unwrap().surface.as_mut().unwrap();
+            let d = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let (w, h) = (d.x_length(), d.y_length());
+            let grown =
+                Extent2d::from_bounds(d.u_min() - w, d.v_min() - h, d.u_max() + w, d.v_max() + h);
+            surface.adjust_step_uv_domain(&k, &grown).unwrap();
+            // on the box, the first edge use takes the second one's trim: not its own drop
+            let swapped = if eus.len() > 1 {
+                let other = eu1::uv_trim_curve(&b, eus[1]).unwrap().0.unwrap();
+                let copy = other.clone_for_evaluation().unwrap();
+                eu1::set_uv_trim_curve(
+                    &mut b,
+                    eus[0],
+                    eu1::UvTrimCurveArg::New(Box::new(copy)),
+                    0.0,
+                    true,
+                    None,
+                )
+                .unwrap();
+                Some(eus[0])
+            } else {
+                None
+            };
+            let before: Vec<_> = eus.iter().map(|&eu| trim_of(&b, eu)).collect();
+            remove_uv_trim_curves_but_rebuilt_alike(&k, &mut b, f).unwrap();
+            for (&eu, was) in eus.iter().zip(&before) {
+                if Some(eu) == swapped {
+                    assert_eq!(trim_of(&b, eu), None, "the swapped trim is removed");
+                    continue;
+                }
+                assert!(was.is_some());
+                assert_eq!(
+                    trim_of(&b, eu),
+                    *was,
+                    "body {body}: the trim stays as it was"
+                );
+                let fresh = eu3::create_uv_trim_curve(&k, &mut b, eu, false, None).unwrap();
+                assert_eq!(
+                    digest(&fresh.curve),
+                    *was,
+                    "body {body}: a fresh build is the same"
+                );
+            }
+            // the removed one builds its own drop again
+            if let Some(eu) = swapped {
+                eu3::get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
+                assert!(trim_of(&b, eu).is_some());
+                assert_ne!(trim_of(&b, eu), before[0]);
+            }
         }
     }
 }

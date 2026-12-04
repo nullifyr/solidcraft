@@ -183,6 +183,16 @@ pub struct PlaneIsoCurve {
     pub uv_iso_curve: Option<Curve>,
 }
 
+/// What [`Plane::own_drop_curve`] makes of a curve.
+#[derive(Debug, Clone)]
+pub(crate) enum PlaneOwnDrop {
+    /// The plane's own drop.
+    Made(PlaneDropCurve),
+    /// No drop of the plane's own: the general `SmSurface::DropCurve` runs, over this
+    /// interval (a B-spline's, as its trim snapped it).
+    General(Extent1d),
+}
+
 /// The result of [`Plane::drop_curve`].
 #[derive(Debug, Clone)]
 pub struct PlaneDropCurve {
@@ -1643,7 +1653,7 @@ impl Plane {
         )
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     fn drop_curve_in<O: SolutionObject>(
         &self,
         k: &Kernel,
@@ -1658,6 +1668,55 @@ impl Plane {
         context: Option<DropSolveContext<'_, O>>,
         face_test: Option<FaceTest<'_>>,
     ) -> Result<PlaneDropCurve> {
+        match self.own_drop_curve(
+            k,
+            uv_domain,
+            curve,
+            interval,
+            approx_tol,
+            keep_all,
+            creating_uv_trim_curve,
+        )? {
+            PlaneOwnDrop::Made(out) => Ok(out),
+            // pass the call along to the general DropCurve method
+            PlaneOwnDrop::General(ivl) => surface_drop_curve(
+                k,
+                self,
+                uv_domain,
+                curve,
+                &ivl,
+                approx_tol,
+                keep_all,
+                owner,
+                owner_zone_tol_3d,
+                context,
+                face_test,
+            ),
+        }
+    }
+
+    /// The body of [`Plane::drop_curve`] up to its call of the general
+    /// `SmSurface::DropCurve`: the drop it makes itself (a line's UV line, a B-spline's
+    /// projected control points), or [`PlaneOwnDrop::General`] with the interval the general
+    /// method is to run over. It reads the plane's position and scales, never its analytic
+    /// domain or NURB: the drop is the same on a plane whose domain a cover grew
+    /// (`CoverCoincidentSurface`), which [`crate::topology::edgeuse::p3`] relies on to keep a
+    /// trim (#12063).
+    ///
+    /// # Errors
+    ///
+    /// Those of the curve evaluations and constructions.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn own_drop_curve(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        curve: &Curve,
+        interval: &Extent1d,
+        approx_tol: f64,
+        keep_all: bool,
+        creating_uv_trim_curve: bool,
+    ) -> Result<PlaneOwnDrop> {
         // init output
         let mut out = PlaneDropCurve {
             max_drop_to_surf: 0.0,
@@ -1689,7 +1748,7 @@ impl Plane {
 
             // no DropCurve without UVDomain intersection
             let Some(found) = found else {
-                return Ok(out);
+                return Ok(PlaneOwnDrop::Made(out));
             };
 
             // union the trimIvl with the line ivl
@@ -1699,7 +1758,7 @@ impl Plane {
                 .intersect(&line_ivl)
                 .unwrap_or_else(|_| Extent1d::new());
             if trim_ivl.is_init() {
-                return Ok(out);
+                return Ok(PlaneOwnDrop::Made(out));
             }
 
             // adjust for partial drops
@@ -1756,7 +1815,7 @@ impl Plane {
                     out.uv_curves.push(Curve::from(line_2d));
                     out.max_approx_dev = 0.0; // the UVLine is an exact rep of the UVDropCurve
                 }
-                return Ok(out);
+                return Ok(PlaneOwnDrop::Made(out));
             }
         }
 
@@ -1764,19 +1823,7 @@ impl Plane {
         // when the curve is a BSpline Curve
         if curve.is_kind_of(BSplineCurve::TYPE) {
             let Some(b_spline) = b_spline_part(curve) else {
-                return surface_drop_curve(
-                    k,
-                    self,
-                    uv_domain,
-                    curve,
-                    &ivl,
-                    approx_tol,
-                    keep_all,
-                    owner,
-                    owner_zone_tol_3d,
-                    context,
-                    face_test,
-                );
+                return Ok(PlaneOwnDrop::General(ivl));
             };
 
             // copy and trim the original crv to the given interval
@@ -1828,19 +1875,7 @@ impl Plane {
 
                 // if clamping moves the control point - give up - pass the call along
                 if dev_from_srf_nrm_line > approx_tol {
-                    return surface_drop_curve(
-                        k,
-                        self,
-                        uv_domain,
-                        curve,
-                        &ivl,
-                        approx_tol,
-                        keep_all,
-                        owner,
-                        owner_zone_tol_3d,
-                        context,
-                        face_test,
-                    );
+                    return Ok(PlaneOwnDrop::General(ivl));
                 }
 
                 // save the dropped control point
@@ -1870,23 +1905,11 @@ impl Plane {
             }
 
             // all done
-            return Ok(out);
+            return Ok(PlaneOwnDrop::Made(out));
         }
 
         // else pass the call along to the general DropCurve method
-        surface_drop_curve(
-            k,
-            self,
-            uv_domain,
-            curve,
-            &ivl,
-            approx_tol,
-            keep_all,
-            owner,
-            owner_zone_tol_3d,
-            context,
-            face_test,
-        )
+        Ok(PlaneOwnDrop::General(ivl))
     }
 
     /// The full analytic ellipse's affine UV image lies strictly in the supplied domain.

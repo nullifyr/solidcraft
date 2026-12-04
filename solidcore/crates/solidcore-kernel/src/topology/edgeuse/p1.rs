@@ -827,6 +827,29 @@ pub fn set_uv_trim_curve(
     Ok(detached)
 }
 
+/// Not upstream (#12063): what removing the UV trim curve of `eu` and building the same curve
+/// again ([`set_uv_trim_curve`] with no curve, then with the new one and no drop-curve record)
+/// leaves of `eu`, its mate and their vertex uses, the curve kept: no drop-curve record, and the
+/// vertex/face gaps reset. For a trim
+/// [`crate::topology::edgeuse::p3::trim_is_its_plane_drop`] finds rebuilt alike.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; `SM_ERR_NULL_POINTER` (as upstream's
+/// dereference) for an edge use without vertex use.
+pub(crate) fn keep_uv_trim_curve_as_rebuilt(b: &mut Brep, eu: EdgeuseId) -> Result<()> {
+    let mate_eu = mate(b, eu)?;
+    for x in [Some(eu), mate_eu].into_iter().flatten() {
+        b.edgeuse_mut(x)?.drop_curve_fail = None;
+        let vu = b
+            .edgeuse(x)?
+            .vertexuse
+            .ok_or_else(|| null("SetUVTrimCurve: edge use without vertex use"))?;
+        b.vertexuse_mut(vu)?.vertex_face_gap.reset();
+    }
+    Ok(())
+}
+
 /// The identity edge use `eu` of `b` owns geometry under ([`Brep::owner_identity`]:
 /// for a [`NamingScheme::Caller`](crate::topology::NamingScheme::Caller) B-rep the key recorded for it, else its notification
 /// identity, the identity `check_brep` checks the owner against), a B-rep that

@@ -2193,6 +2193,101 @@ pub fn get_or_create_uv_trim_curve(
     Ok(out)
 }
 
+/// Not upstream (#12063): whether the UV trim curve of `eu` (on it or its mate) is the one
+/// [`get_or_create_uv_trim_curve`] would build for it now, were it removed, and whether
+/// that build would change nothing else. Such a trim can stay where upstream removes it and
+/// lets the next use build it again (`SmFace::RemoveUVTrimCurves`, after a cover and in the
+/// merge of two faces): keeping it is the same as removing and rebuilding it at once.
+///
+/// `true` only on a plane, for an edge whose curve is no curve on a surface (that one's UV
+/// curve is copied, not dropped), when:
+/// - the plane's own drop ([`crate::surface::plane::Plane::own_drop_curve`]) of the edge
+///   curve over the edge interval, on the face's domain at the edge's fit tolerance
+///   ([`fit_tolerance`]), as [`create_uv_trim_curve`]'s first drop makes it, gives one
+///   curve whose interval is the edge's (`are_same`): the build returns that curve as it is;
+/// - that curve is the trim, by content ([`Content`]: the kind, the control points, the
+///   knots, bit for bit; the drop memo's own test of a drop made again);
+/// - twice its distance from the edge is within the edge tolerance: the build's
+///   `SetUVTrimCurve` then raises no tolerance, and [`refit_raising_trim`] fits nothing.
+///
+/// The plane's drop reads its position and scales, not its analytic domain or NURB, so a trim
+/// passes on a plane a cover grew as it did before. The plane's general fallback (a curve it
+/// cannot project in one piece) is not run: such a trim is removed, as upstream.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of [`fit_tolerance`] and of the drop.
+pub(crate) fn trim_is_its_plane_drop(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<bool> {
+    use crate::surface::surface::p2::SurfaceKind;
+    let digest = |c: &Curve| -> Option<ContentId> {
+        let mut d = Digest::new();
+        c.content(&mut d)?;
+        Some(d.finish())
+    };
+    let Some(kept) = uv_trim_curve(b, eu)?.0.and_then(digest) else {
+        return Ok(false);
+    };
+    let Some(e) = edge(b, eu)? else {
+        return Ok(false);
+    };
+    let Some(f) = faceuse(b, eu)?
+        .map(|fu| faceuse_face(b, fu))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(false);
+    };
+    let on_plane = matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    );
+    let dropped = !matches!(
+        b.edge(e)?.curve.as_ref().map(Curve::kind),
+        None | Some(CurveKind::CrvOnSurf(_))
+    );
+    if !on_plane || !dropped {
+        return Ok(false);
+    }
+    let fit_tol = fit_tolerance(k, b, e)?;
+    let edge_rec = b.edge(e)?;
+    let (interval, tolerance) = (edge_rec.interval, edge_rec.tolerance);
+    let Some(edge_curve) = edge_rec.curve.as_ref() else {
+        return Ok(false);
+    };
+    // the curve as the build drops it: an evaluation copy at the fit tolerance
+    let mut curve = edge_curve.clone_for_evaluation()?;
+    curve.set_owner_zone_tol_3d(Some(fit_tol));
+    let face_rec = b.face(f)?;
+    let Some(SurfaceKind::Plane(plane)) = face_rec.surface.as_ref().map(Surface::kind) else {
+        return Ok(false);
+    };
+    let crate::surface::plane::p1::PlaneOwnDrop::Made(out) = plane.own_drop_curve(
+        k,
+        &face_rec.uv_domain,
+        &curve,
+        &interval,
+        fit_tol,
+        false,
+        true,
+    )?
+    else {
+        return Ok(false);
+    };
+    let [made] = out.uv_curves.as_slice() else {
+        return Ok(false);
+    };
+    let made_interval = made.natural_interval();
+    // the distance the build passes on (`finish`, either form), which raises nothing when
+    // twice it is within the tolerance
+    let distance = out.max_drop_to_surf.max(crate::geom::vector3d::sqrt(
+        out.max_drop_to_surf * out.max_drop_to_surf + out.max_approx_dev * out.max_approx_dev,
+    ));
+    Ok(are_same(made_interval.min(), interval.min())
+        && are_same(made_interval.max(), interval.max())
+        && tolerance >= 2.0 * distance
+        && digest(made) == Some(kept))
+}
+
 /// Not upstream (tangency-labs/solidcore#3399): while a boolean's cleanup tests two faces for
 /// a cover that grows no tolerance (`Caches::refit_raising_trims`), `created`, the new trim of
 /// `eu`, or the same trim fitted again at [`REFIT_SHARE`] of the fit tolerance where the raise

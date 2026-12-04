@@ -358,7 +358,9 @@ fn cover_other_coincident_surface(
         };
         // (passed on: the fork's `SER` in CoverCoincidentSurface, WR-663,
         // tangency-labs/smlib 21dcf69)
-        crate::topology::face::p1::remove_uv_trim_curves(b, face)?;
+        // Not upstream (#12063): a trim the next use would build again as it is stays (a
+        // plane's drop reads its position and scales, which the cover leaves as they were)
+        crate::topology::face::p1::remove_uv_trim_curves_but_rebuilt_alike(k, b, face)?;
     }
     Ok(Cover {
         max_dist: r.max_dist,

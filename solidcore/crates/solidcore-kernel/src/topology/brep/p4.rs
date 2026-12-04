@@ -271,23 +271,36 @@ fn face_notify(
     face3::notify(b, f, &mut n, None, operation, data)
 }
 
+/// `SmFace::RemoveUVTrimCurves` on `face`; with `keep_alike` (not upstream, #12063), except
+/// the trims the next use would build again as they are
+/// ([`face1::remove_uv_trim_curves_but_rebuilt_alike`]).
 fn remove_uv_trim_curves(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut DeleteEnv<'_>,
     face: FaceId,
     body: Option<ObjectRef>,
+    keep_alike: bool,
 ) -> Result<()> {
     if body.is_none() {
-        return face1::remove_uv_trim_curves(b, face);
+        return if keep_alike {
+            face1::remove_uv_trim_curves_but_rebuilt_alike(k, b, face)
+        } else {
+            face1::remove_uv_trim_curves(b, face)
+        };
     }
+    let keep = if keep_alike {
+        face1::trims_rebuilt_alike(k, b, face)?
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let mut notify = NotifyEnv {
         records: env.records,
         attributes: env.attributes,
         key_of: env.key_of,
         context: Some(env.context.as_deref_mut().unwrap_or(&mut k.context)),
     };
-    face1::remove_uv_trim_curves_with_notifications(b, face, &mut notify)
+    face1::remove_uv_trim_curves_keeping_with_notifications(b, face, &keep, &mut notify)
 }
 
 /// `SmFace::ComputeLoopOrientation(pLoop, eOrient)` (default `pUVBounds = NULL`,
@@ -1098,9 +1111,16 @@ fn delete_manifold_edge(
 
     // Remove parameter space curves from both faces if they do not have the same
     // underlying surface
+    // Not upstream (#12063): the face whose surface the merge keeps keeps the trims its next
+    // use would build again as they are: its edge uses keep that surface. (Not where the
+    // merged face is turned over, nor where no faces merge.)
     if !split_loop && surface_of(b, face)? != surface_of(b, face_rad)? {
-        remove_uv_trim_curves(k, b, env, face, body)?;
-        remove_uv_trim_curves(k, b, env, face_rad, body)?;
+        let keeps = |f: FaceId| {
+            merge_face && !both_inner && !same_face && !flip_face && surface_to_keep == Some(f)
+        };
+        let (keep_face, keep_rad) = (keeps(face), keeps(face_rad));
+        remove_uv_trim_curves(k, b, env, face, body, keep_face)?;
+        remove_uv_trim_curves(k, b, env, face_rad, body, keep_rad)?;
     }
 
     // When merging two faces - see if Face Surfaces need to be swapped
