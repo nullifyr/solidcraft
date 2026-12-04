@@ -59,6 +59,22 @@ pub(crate) fn curves_within(a: &Curve, a_on: [f64; 2], b: &Curve, b_on: [f64; 2]
     a.curve.proved_together(&kernel, &a.interval, &b.curve, &b.interval, tol, &[]).map(Some).map_err(|e| e.to_string())
 }
 
+/// Certified convex hulls over consecutive pieces of an edge, with the Euclidean
+/// error of each control coordinate included separately by the caller.
+pub(crate) fn curve_hulls(curve: &Curve, interval: [f64; 2], count: u32) -> Option<Vec<Vec<(Vec3, f64)>>> {
+    use solidcore::geom::extent1d::Extent1d;
+    let kernel = solidcore::kernel::Kernel::default();
+    let made = solidcore::curve::from_parameters::from_parameters(&kernel, &c::curve(curve).ok()?, interval).ok()?;
+    let (lo, hi) = (made.interval.min(), made.interval.max());
+    let scaled = |i| if i == count { hi } else { lo + (hi - lo) * (f64::from(i) / f64::from(count)) };
+    (0..count)
+        .map(|i| {
+            let piece = Extent1d::from_min_max(scaled(i), scaled(i + 1));
+            made.curve.piece_hull_points(&piece).map(|points| points.into_iter().map(|(p, e)| (c::record_vec3(p), e)).collect())
+        })
+        .collect()
+}
+
 /// A record curve over an interval of its parameter, made the kernel's once to drop points onto
 /// ([`Self::nearest`]).
 pub(crate) struct CurveNearest {

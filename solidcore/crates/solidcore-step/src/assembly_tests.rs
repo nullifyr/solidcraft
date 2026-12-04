@@ -1795,7 +1795,7 @@ fn a_grooved_shaft_with_two_lands_in_one_cylinder_face_splits_and_closes() {
     assert!(!solid.sheet, "must close as a solid");
     assert_eq!(solid.brep.faces.len(), 7, "6 input faces become 7 after splitting the 2-band cylinder");
     assert_eq!(solid.face_origin.iter().filter(|&&o| o == 15).count(), 2, "both split bands keep face #15 origin");
-    assert!(solid.notes.iter().any(|n| n.contains("1 faces on a periodic surface with several bands split")), "{:?}", solid.notes);
+    assert!(solid.notes.iter().any(|n| n.contains("1 face on a periodic surface with several bands split")), "{:?}", solid.notes);
     let expected = std::f64::consts::PI * (r * r * 16.0 + rg * rg * 4.0);
     let vol = volume(&solid);
     assert!((vol - expected).abs() <= 1e-6 * expected, "volume {vol} vs expected {expected}");
@@ -1917,7 +1917,61 @@ fn a_torus_with_two_bands_in_one_face_splits_across_periodic_v() {
     let f = asm.add_face(1, torus, loops, Some(0), true).unwrap();
     let solid = asm.finish(0, "torus_two_bands".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }).unwrap();
     assert_eq!(solid.brep.faces.len(), 2, "two torus bands split into two faces");
-    assert!(solid.notes.iter().any(|n| n.contains("1 faces on a periodic surface with several bands split")), "{:?}", solid.notes);
+    assert!(solid.notes.iter().any(|n| n.contains("1 face on a periodic surface with several bands split")), "{:?}", solid.notes);
+    // Integrate r(R + r cos v) over each band's tube interval and one turn in u.
+    let (body, order) = solidcore_ops::Body::from_record(&solid.brep, false).unwrap();
+    let mut areas = [body.face_area(&order, 0, 1e-8).unwrap(), body.face_area(&order, 1, 1e-8).unwrap()];
+    areas.sort_by(f64::total_cmp);
+    let scale = std::f64::consts::TAU * minor;
+    let delta = 2.0 * minor * det::sin_cos(q).0;
+    for (actual, expected) in areas.into_iter().zip([scale * (2.0 * q * major - delta), scale * (2.0 * q * major + delta)]) {
+        assert!((actual - expected).abs() < 1e-6 * expected, "area {actual} vs {expected}");
+    }
+}
+
+/// A tube-winding torus band has a window across v = 0, where both rims start.
+/// The v = 0 seam would cross the window from u = 0.8 to u = 1.2.
+#[test]
+fn torus_tube_band_does_not_seam_through_a_window() {
+    let mut asm = Assembly::new(1e-6, None);
+    let (major, minor) = (10.0, 3.0);
+    let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let tube = |u| {
+        let (s, c) = det::sin_cos(u);
+        BCurve::Circle { frame: Frame { origin: [major * c, major * s, 0.0], x_axis: [c, s, 0.0], y_axis: [0.0, 0.0, 1.0] }, radius: minor }
+    };
+    let uv = |u, v| {
+        let (su, cu) = det::sin_cos(u);
+        let (sv, cv) = det::sin_cos(v);
+        [(major + minor * cv) * cu, (major + minor * cv) * su, minor * sv]
+    };
+    let mut rim = |id, u| {
+        let at = asm.add_vertex(uv(u, 0.0)).unwrap();
+        asm.add_edge(id, tube(u), [0.0, std::f64::consts::TAU], [at, at]).unwrap()
+    };
+    let (lo, alo) = rim(1, 0.5);
+    let (hi, ahi) = rim(2, 1.5);
+    let (u0, u1, v0, v1) = (0.8, 1.2, -0.25, 0.25);
+    let ll = [asm.add_vertex(uv(u0, v0)).unwrap(), asm.add_vertex(uv(u0, v1)).unwrap()];
+    let rr = [asm.add_vertex(uv(u1, v0)).unwrap(), asm.add_vertex(uv(u1, v1)).unwrap()];
+    let rail = |v| {
+        let (s, c) = det::sin_cos(v);
+        BCurve::Circle { frame: Frame { origin: [0.0, 0.0, minor * s], ..frame.clone() }, radius: major + minor * c }
+    };
+    let (left, al) = asm.add_edge(3, tube(u0), [v0, v1], ll).unwrap();
+    let (top, at) = asm.add_edge(4, rail(v1), [u0, u1], [ll[1], rr[1]]).unwrap();
+    let (right, ar) = asm.add_edge(5, tube(u1), [v0, v1], rr).unwrap();
+    let (bottom, ab) = asm.add_edge(6, rail(v0), [u0, u1], [ll[0], rr[0]]).unwrap();
+    let loops =
+        vec![Bound::Edges(vec![(lo, !alo)]), Bound::Edges(vec![(hi, ahi)]), Bound::Edges(vec![(left, al), (top, at), (right, !ar), (bottom, !ab)])];
+    let torus = BSurface::Torus { frame, major_radius: major, minor_radius: minor, tube_start: 0.0 };
+    let face = asm.add_face(28, torus, loops, Some(0), true).unwrap();
+    assert_eq!(asm.add_seams(&mut [vec![(face, true)]]).unwrap(), (1, 0));
+    assert_eq!(asm.faces[face as usize].loops.len(), 2, "the window remains a separate loop");
+    let seam = asm.edges.iter().find(|edge| edge.origin.is_none()).unwrap();
+    let p = CurveEval::new(&seam.curve).unwrap().point(0.5 * (seam.interval[0] + seam.interval[1])).unwrap();
+    let tube_angle = det::atan2(p.z, det::hypot(p.x, p.y) - major);
+    assert!(tube_angle.abs() > v1, "seam crosses the window at tube angle {tube_angle}");
 }
 
 /// #25900: overlapping, unpaired, mis-ordered, or ambiguous multi-band loop layouts keep their
@@ -1951,22 +2005,25 @@ fn invalid_multi_band_loop_layouts_are_refused() {
     // Coincident rims at the same z = 4.
     check_refused("coincident rims", run_circles(&[(0.0, true), (4.0, false), (4.0, true), (10.0, false)]));
 
-    // Overlapping v intervals: slanted ellipse rim z in [3, 7] overlapping next circle at z = 6.
-    {
+    // At phase π/16 the 17 samples miss the ellipse's highest point (z=7).
+    // Its highest sample is about 6.962, below the intersecting rim at z=6.99.
+    for (phase, z) in [(0.0, 6.0), (std::f64::consts::PI / 16.0, 6.99)] {
         let mut asm = Assembly::new(1e-6, None);
         let (e0, a0) = add_circle_edge(&mut asm, 1, 10.0, 0.0, 0.0);
         // Plane z = 5 + 0.2 * x cuts cylinder r = 10 in an ellipse with z in [3, 7].
         let s = det::sqrt(1.04_f64);
         let ex = [1.0 / s, 0.0, 0.2 / s];
         let ey = [0.0, 1.0, 0.0];
-        let v_ell = asm.add_vertex([10.0, 0.0, 7.0]).unwrap();
+        let (sin, cos) = det::sin_cos(phase);
+        let v_ell = asm.add_vertex([10.0 * cos, 10.0 * sin, 5.0 + 2.0 * cos]).unwrap();
         let ell = BCurve::Ellipse { frame: Frame { origin: [0.0, 0.0, 5.0], x_axis: ex, y_axis: ey }, radii: [10.0 * s, 10.0] };
-        let (e1, a1) = asm.add_edge(2, ell, [0.0, std::f64::consts::TAU], [v_ell, v_ell]).unwrap();
-        let (e2, a2) = add_circle_edge(&mut asm, 3, 10.0, 6.0, 0.0);
+        let (e1, a1) = asm.add_edge(2, ell, [phase, phase + std::f64::consts::TAU], [v_ell, v_ell]).unwrap();
+        let (e2, a2) = add_circle_edge(&mut asm, 3, 10.0, z, 0.0);
         let (e3, a3) = add_circle_edge(&mut asm, 4, 10.0, 10.0, 0.0);
         let loops = vec![Bound::Edges(vec![(e0, a0)]), Bound::Edges(vec![(e1, !a1)]), Bound::Edges(vec![(e2, a2)]), Bound::Edges(vec![(e3, !a3)])];
         let f = asm.add_face(1, cyl.clone(), loops, Some(0), true).unwrap();
-        check_refused("overlapping slanted rim", asm.finish(0, "overlap".into(), vec![vec![(f, true)]], Kind::Open { voids: false, outer: true }));
+        let err = asm.add_seams(&mut [vec![(f, true)]]).unwrap_err();
+        assert!(err.contains("not supported yet: a face with several loops around its axis"), "phase {phase}: {err}");
     }
 
     // Non-winding hole lying in the groove [4.5, 5.5] or straddling a rim [3.5, 4.5].

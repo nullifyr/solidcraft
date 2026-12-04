@@ -1045,7 +1045,8 @@ impl<'t> Assembly<'t> {
         self.start_splines_clear_of_faces()?;
         let (seams, split_bands) = self.add_seams(&mut shells)?;
         if split_bands > 0 {
-            notes.push(format!("{split_bands} faces on a periodic surface with several bands split into one face per band"));
+            let noun = if split_bands == 1 { "face" } else { "faces" };
+            notes.push(format!("{split_bands} {noun} on a periodic surface with several bands split into one face per band"));
         }
         if seams > 0 {
             notes.push(format!("{seams} seam edges added to faces that wind around their surface"));

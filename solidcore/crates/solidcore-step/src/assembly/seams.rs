@@ -16,7 +16,8 @@
 //! (v at the start of its knots). A torus face winding around its axis (a band between two
 //! circles about it, a half torus bounded by its rims) gets a seam round the tube at a vertex's
 //! angle, on the face's side of the tube; one winding round its tube (an elbow's wall) a circle
-//! about the axis. A spline closed both ways is refused for now.
+//! about the axis. For two rims on a spline closed both ways, their winding selects its seam
+//! direction. Splitting several spline bands needs certified bounds in the across parameter.
 //!
 //! A face bounded by a slit alone (a loop out along edges and straight back, of no (u, v) area)
 //! on a closed surface is all of that surface less a cut of none: its slit is made its seams
@@ -29,6 +30,7 @@ use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
+use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::nurbs::math::gamma;
 use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
@@ -599,7 +601,7 @@ impl Assembly<'_> {
                 ([], [l]) => self.pole_seam(fi, *l, &ax, left_of_down, &eval)?,
                 ([a], [b]) => self.band_seam(fi, *a, *b, &ax, &eval, &mut splits)?,
                 _ => {
-                    self.split_multi_band(fi, &up, &down, &ax, periods, &eval, shells)?;
+                    self.split_multi_band(fi, &up, &down, &ax, periods, shells)?;
                     split_faces += 1;
                     // Re-process `fi` (now a single band or cap); the newly pushed faces are visited later.
                     continue;
@@ -614,7 +616,7 @@ impl Assembly<'_> {
     /// Split face `fi`, whose loops wind around its periodic surface more than once (e.g. both
     /// lands of a grooved shaft written as one cylinder face with four full-turn circle loops),
     /// into one face per disjoint band or pole cap. Each winding loop is measured in the
-    /// across-seam parameter (`v` when loops wind in `u`, `u` when they wind in `v`), sorted, and
+    /// a coordinate increasing across the seam, sorted, and
     /// paired with the loop bounding the same band on the face's interior side; non-winding loops
     /// (cutouts, pole vertex loops) are assigned to the unique piece whose parameter range
     /// strictly contains them. Overlapping, mis-ordered, unpaired, or ambiguous layouts are
@@ -626,7 +628,6 @@ impl Assembly<'_> {
         down: &[usize],
         ax: &Axis,
         periods: [Option<f64>; 2],
-        eval: &SurfaceEval,
         shells: &mut [Vec<(u32, bool)>],
     ) -> R<()> {
         let face = self.faces.get(fi).ok_or("face reference")?;
@@ -635,7 +636,7 @@ impl Assembly<'_> {
         let d = ax.kind.winds_in();
         let across = 1 - d;
         let period_across = periods.get(across).copied().flatten();
-        let poles: Vec<Vec3> = ax.poles.iter().flatten().copied().collect();
+        let frame = Perpendicular::new(ax);
 
         struct WindingLoop {
             li: usize,
@@ -657,7 +658,7 @@ impl Assembly<'_> {
         for (list, side) in [(up, up_side), (down, down_side)] {
             for &li in list {
                 let bound = face.loops.get(li).ok_or("loop reference")?;
-                let Some([lo, hi]) = self.loop_across_range(bound, ax, across, periods, eval, &poles)? else {
+                let Some([lo, hi]) = self.loop_across_range(bound, ax, &frame, period_across)? else {
                     return Err(refuse());
                 };
                 if let Some(slot) = is_winding.get_mut(li) {
@@ -684,7 +685,7 @@ impl Assembly<'_> {
             let (Some(first), Some(last)) = (wloops.first(), wloops.last()) else {
                 return Err(refuse());
             };
-            if !(last.hi < first.lo + per) {
+            if !(last.hi < (Ivl::from(first.lo) + Ivl::from(per)).lo) {
                 return Err(refuse());
             }
             // Each positive-side rim starts a band whose other rim is its next neighbour.
@@ -694,8 +695,8 @@ impl Assembly<'_> {
                     return Err(refuse());
                 }
                 if a.side == 1 {
-                    let band_hi = if b.lo < a.lo { b.hi + per } else { b.hi };
-                    pieces.push(BandPiece { winding: vec![a.li, b.li], lo: a.lo, hi: band_hi, other: Vec::new() });
+                    let band_hi = if b.lo < a.lo { (Ivl::from(b.lo) + Ivl::from(per)).lo } else { b.lo };
+                    pieces.push(BandPiece { winding: vec![a.li, b.li], lo: a.hi, hi: band_hi, other: Vec::new() });
                 }
             }
         } else {
@@ -713,7 +714,7 @@ impl Assembly<'_> {
                 if ax.poles[0].is_none() {
                     return Err(refuse());
                 }
-                pieces.push(BandPiece { winding: vec![first.li], lo: f64::NEG_INFINITY, hi: first.hi, other: Vec::new() });
+                pieces.push(BandPiece { winding: vec![first.li], lo: f64::NEG_INFINITY, hi: first.lo, other: Vec::new() });
                 i = 1;
             }
             while let Some(a) = wloops.get(i) {
@@ -724,13 +725,13 @@ impl Assembly<'_> {
                     if b.side != -1 {
                         return Err(refuse());
                     }
-                    pieces.push(BandPiece { winding: vec![a.li, b.li], lo: a.lo, hi: b.hi, other: Vec::new() });
+                    pieces.push(BandPiece { winding: vec![a.li, b.li], lo: a.hi, hi: b.lo, other: Vec::new() });
                     i += 2;
                 } else {
                     if ax.poles[1].is_none() {
                         return Err(refuse());
                     }
-                    pieces.push(BandPiece { winding: vec![a.li], lo: a.lo, hi: f64::INFINITY, other: Vec::new() });
+                    pieces.push(BandPiece { winding: vec![a.li], lo: a.hi, hi: f64::INFINITY, other: Vec::new() });
                     i += 1;
                 }
             }
@@ -745,7 +746,7 @@ impl Assembly<'_> {
             if is_winding.get(li).copied().unwrap_or(false) {
                 continue;
             }
-            let Some([h_lo, h_hi]) = self.loop_across_range(bound, ax, across, periods, eval, &poles)? else {
+            let Some([h_lo, h_hi]) = self.loop_across_range(bound, ax, &frame, period_across)? else {
                 return Err(refuse());
             };
             let mut matched: Option<usize> = None;
@@ -755,7 +756,8 @@ impl Assembly<'_> {
                 } else if h_lo == f64::INFINITY && h_hi == f64::INFINITY {
                     piece.hi == f64::INFINITY
                 } else if let Some(per) = period_across {
-                    (piece.lo < h_lo && h_hi < piece.hi) || (piece.lo < h_lo + per && h_hi + per < piece.hi)
+                    let shifted = Ivl::new(h_lo, h_hi) + Ivl::from(per);
+                    (piece.lo < h_lo && h_hi < piece.hi) || (piece.lo < shifted.lo && shifted.hi < piece.hi)
                 } else {
                     piece.lo < h_lo && h_hi < piece.hi
                 };
@@ -815,113 +817,64 @@ impl Assembly<'_> {
         Ok(())
     }
 
-    /// The `[lo, hi]` range of `bound` in the surface's across-seam parameter `across` (`1` for
-    /// loops winding in `u`, `0` for loops winding in `v`). For a periodic `across` parameter
-    /// (`periods[across] = Some(p)`), samples are unwrapped along the loop and shifted so `lo`
-    /// lies in `[0, p)` (returning `None` if the loop spans a full period or more). A vertex loop
-    /// at `ax.poles[0]` returns `(-∞, -∞)` and one at `ax.poles[1]` returns `(+∞, +∞)`.
-    fn loop_across_range(
-        &self,
-        bound: &Bound,
-        ax: &Axis,
-        across: usize,
-        periods: [Option<f64>; 2],
-        eval: &SurfaceEval,
-        poles: &[Vec3],
-    ) -> R<Option<[f64; 2]>> {
-        let period_across = periods.get(across).copied().flatten();
-        match bound {
+    /// Enclose a loop in a coordinate increasing with the parameter across its seam.
+    /// Height is monotone there on cylinders, cones and spheres. On a torus use its physical
+    /// longitude or tube angle, lifting consecutive hulls into the same period. A general
+    /// revolution or spline needs a certified inverse chart, which is not available here.
+    fn loop_across_range(&self, bound: &Bound, ax: &Axis, frame: &Perpendicular, period: Option<f64>) -> R<Option<[f64; 2]>> {
+        let range = match bound {
             Bound::Vertex(v) => {
                 let x = self.vertices.get(*v as usize).ok_or("vertex reference")?;
                 let p = Vec3::from(x.point);
                 let reach = self.tol.max(x.tolerance);
-                if period_across.is_none() {
+                if period.is_none() {
                     if ax.poles[0].is_some_and(|q| p.dist(q) <= reach) {
-                        return Ok(Some([f64::NEG_INFINITY, f64::NEG_INFINITY]));
+                        return Ok(Some([f64::NEG_INFINITY; 2]));
                     }
                     if ax.poles[1].is_some_and(|q| p.dist(q) <= reach) {
-                        return Ok(Some([f64::INFINITY, f64::INFINITY]));
+                        return Ok(Some([f64::INFINITY; 2]));
                     }
                 }
-                let Some(q) = eval.project(p, None, f64::INFINITY) else { return Ok(None) };
-                let Some(&val) = q.get(across) else { return Ok(None) };
-                if !val.is_finite() {
-                    return Ok(None);
-                }
-                let val = period_across.map_or(val, |per| val.rem_euclid(per));
-                Ok(Some([val, val]))
+                across_hull(&[(p, 0.0)], ax, frame, reach)
             }
             Bound::Edges(es) => {
-                if es.is_empty() {
-                    return Ok(None);
-                }
-                let starts = Starts::default();
-                let mut last: Option<[f64; 2]> = None;
-                let mut last_across: Option<f64> = None;
-                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-                let step_size = |a: [f64; 2], b: [f64; 2]| -> f64 {
-                    let mut best = 0.0f64;
-                    for ((&x, &y), per) in a.iter().zip(b.iter()).zip(periods) {
-                        let d = match per {
-                            Some(p) => (wrap_by(y - x, p) / p).abs(),
-                            None => (y - x).abs(),
-                        };
-                        best = best.max(d);
-                    }
-                    best
-                };
+                let mut range: Option<Ivl> = None;
+                let mut previous: Option<Ivl> = None;
+                // Short pieces keep a torus's radial and height boxes from covering its tube
+                // centre. Each box covers a full subspan of the edge, including its endpoints.
+                let count = if period.is_some() { 16 } else { 1 };
                 for &(e, forward) in es {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
-                    let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                    let [a, b] = edge.interval;
-                    let reach = self.tol.max(edge.tolerance);
-                    for k in 0..=SAMPLES {
-                        let s = k as f64 / SAMPLES as f64;
-                        let t = if forward { a + (b - a) * s } else { b - (b - a) * s };
-                        let p = c.point(t).ok_or("edge point")?;
-                        if poles.iter().any(|q| p.dist(*q) <= reach) {
-                            continue;
+                    let Some(mut hulls) = crate::kernel::curve_hulls(&edge.curve, edge.interval, count) else { return Ok(None) };
+                    if !forward {
+                        hulls.reverse();
+                    }
+                    for points in hulls {
+                        let Some(mut part) = across_hull(&points, ax, frame, self.tol.max(edge.tolerance)) else { return Ok(None) };
+                        if let (Some(per), Some(last)) = (period, previous) {
+                            // The two hulls enclose a shared endpoint and each spans less than
+                            // half a turn, so the nearest centres select its unique lift.
+                            let turns = ((last.mid() - part.mid()) / per).round();
+                            part = part + Ivl::from(turns) * Ivl::from(per);
+                            if part.lo > last.hi || last.lo > part.hi {
+                                return Ok(None);
+                            }
                         }
-                        let off = |q: Option<[f64; 2]>| q.and_then(|q| eval.point(q).map(|pt| (q, pt.dist(p))));
-                        let candidates: Vec<([f64; 2], f64)> =
-                            [off(eval.project(p, last, f64::INFINITY)), off(eval.project_with(&starts, p, None, f64::INFINITY))]
-                                .into_iter()
-                                .flatten()
-                                .collect();
-                        let within = candidates.iter().filter(|c| c.1 <= reach);
-                        let pick = match last {
-                            Some(l) => within.min_by(|x, y| step_size(l, x.0).total_cmp(&step_size(l, y.0))),
-                            None => within.min_by(|x, y| x.1.total_cmp(&y.1)),
-                        }
-                        .or_else(|| candidates.iter().min_by(|x, y| x.1.total_cmp(&y.1)));
-                        let Some(&(q, _)) = pick else { return Ok(None) };
-                        let Some(&raw) = q.get(across) else { return Ok(None) };
-                        if !raw.is_finite() {
-                            return Ok(None);
-                        }
-                        let val = match period_across {
-                            Some(per) => last_across.map_or_else(|| raw.rem_euclid(per), |prev| prev + wrap_by(raw - prev, per)),
-                            None => raw,
-                        };
-                        lo = lo.min(val);
-                        hi = hi.max(val);
-                        last = Some(q);
-                        last_across = Some(val);
+                        previous = Some(part);
+                        range = Some(range.map_or(part, |r| r.hull(part)));
                     }
                 }
-                if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
-                    return Ok(None);
-                }
-                if let Some(per) = period_across {
-                    if !(hi - lo < per) {
-                        return Ok(None);
-                    }
-                    let lo_mod = lo.rem_euclid(per);
-                    return Ok(Some([lo_mod, lo_mod + (hi - lo)]));
-                }
-                Ok(Some([lo, hi]))
+                range
             }
+        };
+        let Some(mut range) = range else { return Ok(None) };
+        if let Some(per) = period {
+            if !(range.hi - range.lo < per) {
+                return Ok(None);
+            }
+            range = range - Ivl::from((range.lo / per).floor()) * Ivl::from(per);
         }
+        Ok(range.is_finite().then_some([range.lo, range.hi]))
     }
 
     /// Split every edge that passes through a pole of a face it bounds (a sphere's, a revolved
@@ -2464,9 +2417,16 @@ impl Assembly<'_> {
         let blocked = self.blocked_angles(fi, la, lb, ax)?;
         let frame = Perpendicular::new(ax);
         let first = self.start(*a_es.first().ok_or("empty loop")?)?;
-        // The surface's parameter `d` at an angle about the axis: offset from the frame's angle
-        // by that of A's first vertex (both measured right-handed about the axis).
-        let offset = angle(self, first)? - frame.angle(self.vpoint(first)?);
+        // Most blocked angles are in the axis frame, offset from the surface's parameter.
+        // For a tube-winding torus use the surface's tube parameter directly.
+        let blocked_angle = |p: Vec3| -> R<f64> {
+            if ax.kind == Kind::TorusTube {
+                eval.project(p, None, f64::INFINITY).map(|q| q[1]).ok_or_else(|| "a point off its torus".to_string())
+            } else {
+                Ok(frame.angle(p))
+            }
+        };
+        let offset = angle(self, first)? - blocked_angle(self.vpoint(first)?)?;
         if let Kind::Revolved(_) = ax.kind {
             // A revolution's form starts on the quarter line its seam lies in (`brep::form`: a
             // whole turn is the four quarters from the one it starts in), and its frame cannot
@@ -2486,7 +2446,7 @@ impl Assembly<'_> {
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);
         }
         let clear = |s: &Self, v: u32| -> R<bool> {
-            let a = frame.angle(s.vpoint(v)?);
+            let a = blocked_angle(s.vpoint(v)?)?;
             Ok(blocked.as_ref().is_none_or(|b| b.clear(a)))
         };
         let long = |s: &Self, va: u32, pb: Vec3| -> R<bool> { Ok(s.vpoint(va)?.dist(pb) > s.tol) };
@@ -2551,9 +2511,9 @@ impl Assembly<'_> {
                 let target = middle + offset;
                 let (ea, ta, pa) = self.meets(&a_es, d, target, ax.period, eval)?.ok_or_else(|| unsupported("a band whose bounds share no angle"))?;
                 let (eb, tb, pb) = self.meets(&b_es, d, target, ax.period, eval)?.ok_or_else(|| unsupported("a band whose bounds share no angle"))?;
-                // Both points at the clear angle chosen: the surface's parameter runs the way
-                // the angle does.
-                if !(blocked.as_ref().is_none_or(|b| b.clear(frame.angle(pa)) && b.clear(frame.angle(pb)))) {
+                // Both points must lie at clear angles in the chart used to block the seam.
+                let (aa, ab) = (blocked_angle(pa)?, blocked_angle(pb)?);
+                if blocked.as_ref().is_some_and(|b| !b.clear(aa) || !b.clear(ab)) {
                     return Err(unsupported("a band whose seam's angle meets its other loops"));
                 }
                 if !(pa.dist(pb) > self.tol) {
@@ -3029,15 +2989,27 @@ impl Assembly<'_> {
     /// reach the same angles (save two pieces one after the other running the same way, which
     /// meet at their shared end only). Each blocked arc is widened by its rounding and by the
     /// tolerance at the piece's smallest radius (`tol / r`), so a vertex that lies off its curve's
-    /// end by a rounding, or a loop within the tolerance of the seam, is not clear. `None` round a
-    /// torus's tube, where the loops wind in v and the angle about the axis does not part them.
+    /// end by a rounding, or a loop within the tolerance of the seam, is not clear. A torus band
+    /// that winds in v blocks the other loops in the tube's angle.
     fn blocked_angles(&self, fi: usize, la: usize, lb: usize, ax: &Axis) -> R<Option<Blocked>> {
+        let face = self.faces.get(fi).ok_or("face reference")?;
+        let frame = Perpendicular::new(ax);
+        let mut arcs = Vec::new();
+        if ax.kind == Kind::TorusTube {
+            let BSurface::Torus { major_radius, minor_radius, tube_start, .. } = &face.surface else { return Err("torus reference".into()) };
+            let tube = Axis { kind: Kind::Torus { major: *major_radius, minor: *minor_radius }, ..*ax };
+            for (_, bound) in face.loops.iter().enumerate().filter(|(li, _)| *li != la && *li != lb) {
+                let Some([lo, hi]) = self.loop_across_range(bound, &tube, &frame, Some(TAU))? else {
+                    return Ok(Some(Blocked { arcs: vec![[0.0, TAU]] }));
+                };
+                let span = Ivl::new(lo, hi) - Ivl::from(*tube_start);
+                arcs.push([span.lo, span.hi]);
+            }
+            return Ok((!arcs.is_empty()).then_some(Blocked { arcs }));
+        }
         if ax.kind.winds_in() != 0 {
             return Ok(None);
         }
-        let frame = Perpendicular::new(ax);
-        let face = self.faces.get(fi).ok_or("face reference")?;
-        let mut arcs = Vec::new();
         for (li, l) in face.loops.iter().enumerate() {
             let es = match l {
                 Bound::Vertex(v) => {
@@ -3205,6 +3177,50 @@ fn remove_loop(face: &mut super::FaceB, gone: usize, kept: usize) {
         Some(o) if o > gone => Some(o - 1),
         o => o,
     };
+}
+
+/// The across-seam coordinate over a convex hull with a certified error per coordinate.
+fn across_hull(points: &[(Vec3, f64)], ax: &Axis, frame: &Perpendicular, tol: f64) -> Option<Ivl> {
+    let coordinate = |dir: Vec3| {
+        points
+            .iter()
+            .map(|&(p, err)| {
+                let d = (p - ax.origin).dot(dir);
+                // The interval covers the hull coordinate errors, the fit tolerance, and roundoff
+                // in the frame, projection and padding arithmetic, even after cancellation.
+                let scale = 1.0 + p.x.abs() + p.y.abs() + p.z.abs() + ax.origin.x.abs() + ax.origin.y.abs() + ax.origin.z.abs();
+                let pad = 4.0 * (err + tol) + gamma(32) * scale;
+                Ivl::checked(d - pad, d + pad)
+            })
+            .reduce(Ivl::hull)
+    };
+    match ax.kind {
+        Kind::Ruled | Kind::Sphere(_) => coordinate(ax.z).filter(|r| r.is_finite()),
+        Kind::TorusTube => angle_box(coordinate(frame.x)?, coordinate(frame.y)?),
+        Kind::Torus { major, .. } => {
+            let (x, y) = (coordinate(frame.x)?, coordinate(frame.y)?);
+            let x = Ivl::new(x.mig(), x.mag());
+            let y = Ivl::new(y.mig(), y.mag());
+            angle_box((x * x + y * y).sqrt() - Ivl::from(major), coordinate(ax.z)?)
+        }
+        Kind::Revolved(_) | Kind::Iso { .. } => None,
+    }
+}
+
+/// A rectangle clear of the origin subtends less than half a turn. The extremal rays reach
+/// corners, whose angles can all be lifted relative to the first corner.
+fn angle_box(x: Ivl, y: Ivl) -> Option<Ivl> {
+    if !x.is_finite() || !y.is_finite() || (x.mig() == 0.0 && y.mig() == 0.0) {
+        return None;
+    }
+    let first = det::atan2(y.lo, x.lo);
+    let range = [x.lo, x.hi]
+        .into_iter()
+        .flat_map(|x| [y.lo, y.hi].map(|y| wrap(det::atan2(y, x) - first)))
+        .fold(Ivl::from(0.0), |range, a| range.hull(Ivl::from(a)));
+    let pad = gamma(32) * TAU;
+    let range = range + Ivl::from(first) + Ivl::new(-pad, pad);
+    (range.is_finite() && range.hi - range.lo < PI).then_some(range)
 }
 
 /// A curve's NURBS form over `interval`, and the interval on it: a spline is its own, a line,
