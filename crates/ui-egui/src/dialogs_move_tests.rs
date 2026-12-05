@@ -265,7 +265,58 @@ fn point_to_point_takes_the_origin_point() {
     let d = h.app.dialog.clone().unwrap();
     assert_eq!(d.inputs[2].items, vec![Sel::Vertex { body: String::new(), point: Vec3::ZERO }], "the origin is the To point");
     let p = params(&h.app, &d).unwrap();
-    assert_eq!(p["translate"], json!([mm(-hi.x), mm(-hi.y), mm(-hi.z)]), "the corner goes onto the origin");
+    let translate: [String; 3] = serde_json::from_value(p["translate"].clone()).unwrap();
+    assert_eq!(Vec3::from(translate.map(|distance| len(&h.app, &distance).unwrap())), -hi, "the corner goes onto the origin");
+}
+
+#[test]
+fn point_placement_picks_planar_spatial_and_construction_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": 3})).unwrap();
+    h.app.run("sketch.point", json!({"point": [42.123456789, 7], "id": "target"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    h.app.run("sketch.point3d", json!({"point": [55, 18, 12]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [32, 25, 8]}, "name": "Datum"})).unwrap();
+    h.call("ui.set", json!({"showSketches": true}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.camera", json!({"target": [25, 12, 0], "distance": 130}));
+    h.settle();
+
+    let planar = [42.123456789, 7.0, 3.0];
+    let spatial = [55.0, 18.0, 12.0];
+    let datum = [32.0, 25.0, 8.0];
+    for (mode, from, to, expected) in [
+        (POINT_TO_POINT, [0.0, 0.0, 10.0], Some(planar), [planar[0], 7.0, -7.0]),
+        (POINT_TO_POINT, planar, Some(spatial), [55.0 - planar[0], 11.0, 9.0]),
+        (POINT_TO_POINT, spatial, Some(datum), [-23.0, 7.0, -4.0]),
+        (POINT_TO_POSITION, datum, None, [-32.0, -25.0, -8.0]),
+        (POINT_TO_POSITION, spatial, None, [-55.0, -18.0, -12.0]),
+    ] {
+        h.app.start("solid.move");
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.kind = kind(mode, &h.app.session.doc);
+            d.inputs = inputs(mode);
+            d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+            d.active = 1;
+        }
+        h.step(&json!({"click": {"world": from}})).unwrap();
+        if let Some(to) = to {
+            h.app.dialog.as_mut().unwrap().active = 2;
+            h.step(&json!({"click": {"world": to}})).unwrap();
+        }
+        let d = h.app.dialog.as_ref().unwrap();
+        let p = params(&h.app, d).unwrap();
+        let translate: [String; 3] = serde_json::from_value(p["translate"].clone()).unwrap();
+        let translate = translate.map(|distance| len(&h.app, &distance).unwrap());
+        assert!(Vec3::from(translate).dist(Vec3::from(expected)) < 1e-9, "{p}");
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+    }
 }
 
 /// #4776: the box shows the value of the handle dragged: the distance along the Y arrow after
@@ -710,6 +761,63 @@ fn triad_drag_ends_where_the_button_was_released() {
     // The button is let go and the mouse already moves on: one frame carries both.
     h.frame_with(vec![button(released, false), egui::Event::PointerMoved(pos(later))]);
     assert_eq!(value(&h), "20 mm", "the drag ends where the button was released");
+}
+
+/// Only the primary button drags the triad (owner, 12-04: a right click on a handle must never
+/// move it). A right click, a right drag and a middle drag on its X arrow leave the move at zero;
+/// the middle drag pans the view instead. A left drag after them still moves it.
+#[test]
+fn only_the_primary_button_drags_the_triad() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 10})).unwrap();
+    h.app.start("solid.move");
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    }
+    h.frames(3);
+    let pos = |p: [f64; 2]| egui::pos2(p[0] as f32, p[1] as f32);
+    let press = |button, p: [f64; 2], pressed: bool| egui::Event::PointerButton { pos: pos(p), button, pressed, modifiers: Default::default() };
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    let start = value(&h);
+    // A right click on the arrow, press and release in place.
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+    h.frame_with(vec![press(egui::PointerButton::Secondary, grip, true)]);
+    h.frame_with(vec![press(egui::PointerButton::Secondary, grip, false)]);
+    h.frames(2);
+    assert_eq!(value(&h), start, "a right click moved the triad");
+    h.app.viewport.context_menu = None;
+    h.frames(2);
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let cam = h.app.cam;
+        let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+        let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+        h.frame_with(vec![press(button, grip, true)]);
+        for k in 1..=8 {
+            let t = k as f64 / 8.0;
+            h.frame_with(vec![egui::Event::PointerMoved(pos([grip[0] + (to[0] - grip[0]) * t, grip[1] + (to[1] - grip[1]) * t]))]);
+        }
+        assert_eq!(value(&h), start, "{button:?} drag moved the triad");
+        h.frame_with(vec![press(button, to, false)]);
+        h.frames(2);
+        assert_eq!(value(&h), start, "{button:?} drag moved the triad on release");
+        h.app.viewport.context_menu = None;
+        if button == egui::PointerButton::Middle {
+            assert_ne!(h.app.cam, cam, "the middle drag pans the view");
+        }
+    }
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let to = h.at(&json!({"gizmo": "x", "by": [20.0, 0.0, 0.0]})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(pos(grip))]);
+    h.frame_with(vec![press(egui::PointerButton::Primary, grip, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(pos(to))]);
+    h.frame_with(vec![press(egui::PointerButton::Primary, to, false)]);
+    assert_eq!(value(&h), "20 mm", "a left drag still moves it");
 }
 
 /// On a GPU a Move's bodies are a layer: a step of the triad's drag changes its motion alone, and
@@ -1860,15 +1968,15 @@ fn box_and_sketch_line(point: Option<[f64; 2]>) -> crate::scenario::Harness {
     h
 }
 
-/// Move's points don't take a sketch point: one beside a line's woken middle no longer hides
-/// the middle, which a click there picks.
+/// Free Move's Pivot doesn't take a sketch point (Point to Point's From and To do, #14473): one
+/// beside a line's woken middle no longer hides the middle, which a click there picks.
 #[test]
 fn a_point_the_input_doesnt_take_leaves_the_woken_middle() {
     let mut h = box_and_sketch_line(Some([70.3, 0.0]));
     h.app.start("solid.move");
     let d = h.app.dialog.as_mut().unwrap();
-    d.kind = kind(POINT_TO_POINT, &h.app.session.doc);
-    d.inputs = inputs(POINT_TO_POINT);
+    d.kind = kind(FREE, &h.app.session.doc);
+    d.inputs = inputs(FREE);
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     d.active = 1;
     h.step(&json!({ "move": { "world": [65, 0, 0] } })).unwrap();
