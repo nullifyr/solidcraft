@@ -1998,18 +1998,36 @@ fn classify_remaining(
             if source_marks.is_marked(source_k, Entity::Face(f), mark) {
                 continue;
             }
-            if !reverse
-                && matches!(
-                    operation,
-                    BooleanOperation::ExclusiveOr
-                        | BooleanOperation::Merge
-                        | BooleanOperation::PartialMerge
-                )
-            {
+            let keeps_both_sides = matches!(
+                operation,
+                BooleanOperation::ExclusiveOr
+                    | BooleanOperation::Merge
+                    | BooleanOperation::PartialMerge
+            );
+            if !reverse && keeps_both_sides {
                 faces.keep.push(f);
                 continue;
             }
             let mut collected = Vec::new();
+            if reverse && keeps_both_sides {
+                // Not upstream (#24729): these operations keep a face of the other body on
+                // either side of the primary, so no point is classified, as in the primary's
+                // pass. A face whose edges all lie on the primary's boundary (a disc whose one
+                // circle edge the primary already holds) has no edge point that finds a
+                // region, and was left out of the result.
+                traverser::collect_faces(
+                    source_k,
+                    source,
+                    source_marks,
+                    Some(f),
+                    mark,
+                    &mut collected,
+                    None,
+                    None,
+                )?;
+                faces.other_keep.extend(collected);
+                continue;
+            }
             if !reverse {
                 traverser::collect_faces(
                     source_k,

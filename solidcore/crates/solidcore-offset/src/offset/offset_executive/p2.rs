@@ -8491,4 +8491,78 @@ mod tests {
             "has no surface",
         );
     }
+
+    /// #24729: a merge keeps a face of the other body whose edges all lie on the primary. The
+    /// frustum r 25 to r 10 x 50 notched on its top rim 2 degrees round from +X (stress corpus
+    /// S0440, #18285; `notched_frustum` in solidcore-ops' offset tests), both seams turned
+    /// 0.6131 rad, shelled 1 in and open at the top, by the first shell alone (seams turned
+    /// clear of holes only, no retry). The merge of the offset faces adds the notch floor's
+    /// offset, a disc on z = 39 whose one circle edge the result already holds from the notch
+    /// wall's offset. Its one sample point lies on that edge, so it found no region and the disc
+    /// was left out: the shell was refused as not a manifold solid, and only the retry with the
+    /// seams turned clear of the notch built it. A Merge keeps the other body's faces on
+    /// either side, so the disc is kept without a point classified.
+    ///
+    /// The volume is the closed form of
+    /// `a_frustum_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis` there
+    /// (the frustum, less the notch, less the cavity the offset side bounds less the notch
+    /// wall's offset grown into it): 7414.491782593225.
+    #[test]
+    fn a_merge_keeps_a_face_whose_edges_all_lie_on_the_other_body() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::kernel::UpstreamFixes;
+        use crate::math::{Point2, Point3};
+        use crate::offset::shell_seams::Clearance;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        use crate::surface::surface::p2::SurfaceKind;
+        use crate::topology::proto_topology::p1::api_transform::{api_rotate, TransformObject};
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let (seam, at) = (0.6131_f64.to_degrees(), 2.0_f64);
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let mut frustum = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 25.0, 10.0, 50.0).unwrap();
+        let turn = Some(TransformObject::Brep(&mut frustum));
+        api_rotate(&mut k, turn, Point3::new(0.0, 0.0, 0.0), z, seam).unwrap();
+        // the notch's seam turned by `seam` about its own axis, then the notch moved round by `at`
+        let on_rim = Point3::new(10.0, 0.0, 40.0);
+        let mut notch = create_cylinder(&mut k, on_rim, 1.2, 10.0).unwrap();
+        let turn = Some(TransformObject::Brep(&mut notch));
+        api_rotate(&mut k, turn, on_rim, z, seam - at).unwrap();
+        let turn = Some(TransformObject::Brep(&mut notch));
+        api_rotate(&mut k, turn, Point3::new(0.0, 0.0, 0.0), z, at).unwrap();
+        let mut part = boolean_difference(&mut k, frustum, notch).unwrap();
+        part.refresh_cached_topology();
+        let top: Vec<FaceId> = bp1::faces(&part, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                matches!(
+                    face::surface(&part, f).unwrap().unwrap().kind(),
+                    SurfaceKind::Plane(p) if (p.evaluate_point(Point2::new(0.0, 0.0)).z - 50.0).abs() < 1e-9
+                )
+            })
+            .collect();
+        assert_eq!(top.len(), 1, "one top face");
+        let options = ShellOptions {
+            offset: OffsetOptions {
+                distance: -1.0,
+                extend_convex_edges: true,
+                merge_results: true,
+            },
+            create_offset_solid: true,
+            merge_sheet_side_walls: true,
+        };
+        let (mut source, mut cleared) = cleared_source(&mut k, &part, &top, Clearance::Holes).unwrap();
+        let made = shell_of_cleared(&mut k, &mut source, &mut cleared, options, &top)
+            .unwrap_or_else(|e| panic!("the first shell: {e:?}"));
+        let mut b = made.shell;
+        let c = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(c.is_valid(), "{:?}", c.lines());
+        assert!(crate::query::api_queries::brep_is_manifold_solid(&b).unwrap());
+        let got = crate::mass::integrator::properties::brep_volume_default(&k, &mut b, 1e-9).unwrap();
+        let want = 7_414.491_782_593_225;
+        assert!((got - want).abs() <= 1e-7 * want, "{got} vs {want}");
+    }
 }
