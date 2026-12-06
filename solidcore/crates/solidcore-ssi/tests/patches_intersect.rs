@@ -308,6 +308,35 @@ fn patches_on_one_plane_meet_in_the_boundary_of_the_region_they_share() {
 }
 
 #[test]
+fn coincident_boundary_stays_one_closed_loop_regardless_of_patch_order() {
+    use solidcore_ssi::patches::geom3::{Frame, V3 as Exact3};
+
+    let xy = square_on_plane([0.0, 0.0], 1.0, 0.0);
+    let mut xz = square([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    xz.analytic = Some(solidcore_ssi::patches::surface3::Surf::Plane {
+        f: Frame {
+            o: Exact3::new(0.0, 0.0, 0.0),
+            x: Exact3::new(1.0, 0.0, 0.0),
+            z: Exact3::new(0.0, -1.0, 0.0),
+        },
+    });
+
+    let body_a = [xy.clone()];
+    for body_b in [[xz.clone(), xy.clone()], [xy, xz]] {
+        let result = intersect_bodies(&body_a, &body_b, &Options::default()).unwrap();
+        assert_eq!(
+            result.curves.len(),
+            1,
+            "expected one closed loop, got {:?}",
+            result.curves
+        );
+        let curve = &result.curves[0];
+        assert!(curve.closed, "coincident boundary loop split open");
+        assert_eq!(curve.kind, CurveKind::RegionBoundary);
+    }
+}
+
+#[test]
 fn parallel_planes_1e_7_apart_are_proved_apart_not_refused() {
     let a = [square_on_plane([0.0, 0.0], 2.0, 0.0)];
     let b = [square_on_plane([0.5, 0.5], 2.0, 1e-7)];

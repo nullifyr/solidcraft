@@ -22,10 +22,13 @@ Curve-bounded, STEP, offset and in-volume surfaces aren't given to `patches` yet
 
 ## Out: curves built together (`curves`)
 
-Each `patches` curve is a list of points, each carrying both surfaces' parameters. It becomes a 3D curve
-and two UV curves that share one parameter (chord length) and one knot vector: cubic Hermite
-interpolants with continuous tangents. The 3D tangent runs along the two normals' cross product
-where the surfaces cross, and comes from the neighboring points where they're tangent. Each UV
+Each `patches` curve is a list of points, each carrying both surfaces' parameters, together with the
+kind `patches` proved for it (`Crossing`, `Tangent`, or `RegionBoundary`). It becomes a 3D curve and
+two UV curves that share one parameter (chord length) and one knot vector: cubic Hermite
+interpolants with continuous tangents, carrying that proved kind through to `TsectCurveType`. The 3D
+tangent runs along the two normals' cross product where `na × nb` is well conditioned (`sin θ > 1e-3`),
+and falls back to the neighboring points where the normals are nearly parallel (including shallow
+proved crossings). Each UV
 tangent is the 3D tangent pulled back through that surface's Jacobian, or comes from the
 neighboring points where the Jacobian is badly conditioned (near a pole). So the trims are the
 intersection's own parameter curves, not fits projected onto the surfaces afterwards (upstream

@@ -117,6 +117,21 @@ pub enum CurveKind {
     RegionBoundary,
 }
 
+impl CurveKind {
+    /// Deterministic precedence when two patch pairs trace the exact same geometric
+    /// arc: a coincident region's boundary wins over a transverse/tangent trace from
+    /// an adjacent patch so the coincident boundary closes into one loop regardless
+    /// of patch order, and `Tangent` outranks `Crossing` so twin deduplication never
+    /// depends on input order.
+    fn precedence(self) -> u8 {
+        match self {
+            CurveKind::Crossing => 0,
+            CurveKind::Tangent => 1,
+            CurveKind::RegionBoundary => 2,
+        }
+    }
+}
+
 /// One traced arc before joining, carrying the kind proved for it.
 #[derive(Clone, Debug)]
 pub(crate) struct Arc {
@@ -1585,8 +1600,13 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
         // Either way along: an edge both patches' fields trace, one from each
         // side, ran opposite ways, and joined end to start with its copy it was
         // a closed loop of twice its length (ssi-corpus
-        // y23_t6_ex6_four_boundary_curves).
-        let twin = unique.iter().any(|other| {
+        // y23_t6_ex6_four_boundary_curves). When two patch pairs trace the same
+        // geometric edge with different kinds (e.g., an adjacent transverse face
+        // and a coincident face sharing one edge), keep the higher-precedence arc
+        // (`RegionBoundary > Tangent > Crossing`) so the result is independent of
+        // patch order and coincident boundaries stay closed; same-kind twins keep
+        // the first copy.
+        if let Some(existing) = unique.iter_mut().find(|other| {
             let (Some(o_first), Some(o_last), Some(o_middle)) = (
                 other.points.first(),
                 other.points.last(),
@@ -1598,8 +1618,11 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
             let ends = (norm(sub(o_first, first)) < ctx.link && norm(sub(o_last, last)) < ctx.link)
                 || (norm(sub(o_first, last)) < ctx.link && norm(sub(o_last, first)) < ctx.link);
             ends && norm(sub(o_middle.p, middle)) < ctx.link * 1e3
-        });
-        if !twin {
+        }) {
+            if kind.precedence() > existing.kind.precedence() {
+                *existing = Arc { kind, points };
+            }
+        } else {
             unique.push(Arc { kind, points });
         }
     }
