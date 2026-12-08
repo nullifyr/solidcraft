@@ -69,7 +69,7 @@ pub fn open_gap_probe(span: [f64; 2], left: [f64; 2], right: [f64; 2]) -> Option
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GapLabel {
     /// True intersection lies within the target trim.
-    Inside,
+    ExactInside,
     /// An intentional tolerance contact; never an exact crossing certificate.
     ToleranceContact,
     /// No eligible intersection in the gap.
@@ -112,7 +112,7 @@ pub fn collect_runs(labels: &[GapLabel], joins: &[Join]) -> Option<Vec<Run>> {
         match kind {
             GapLabel::Outside => continue,
             GapLabel::Unresolved => return None,
-            GapLabel::Inside | GapLabel::ToleranceContact => {}
+            GapLabel::ExactInside | GapLabel::ToleranceContact => {}
         }
         if let Some(last) = runs.last_mut() {
             if last.kind == kind
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn small_positive_event_radius_cannot_round_to_an_exact_point() {
-        let [lo, hi] = bounded_event_at(0.5, 2.0_f64.powi(-56)).unwrap();
+        let [lo, hi] = bounded_event_at(0.5, solidcore::math::det::powi(2.0, -56)).unwrap();
         assert!(lo < 0.5 && hi > 0.5);
     }
 
@@ -157,11 +157,11 @@ mod tests {
     #[test]
     fn runs_preserve_exact_and_tolerance_provenance() {
         let list = [
-            GapLabel::Inside,
+            GapLabel::ExactInside,
             GapLabel::ToleranceContact,
             GapLabel::ToleranceContact,
             GapLabel::Outside,
-            GapLabel::Inside,
+            GapLabel::ExactInside,
         ];
         let runs = collect_runs(
             &list,
@@ -173,8 +173,12 @@ mod tests {
             [0..1, 1..3, 4..5]
         );
         assert_eq!(runs[1].kind, GapLabel::ToleranceContact);
-        assert!(collect_runs(&[GapLabel::Inside, GapLabel::Unresolved], &[Join::Split]).is_none());
-        let same = [GapLabel::Inside, GapLabel::Inside];
+        assert!(collect_runs(
+            &[GapLabel::ExactInside, GapLabel::Unresolved],
+            &[Join::Split]
+        )
+        .is_none());
+        let same = [GapLabel::ExactInside, GapLabel::ExactInside];
         assert!(collect_runs(&same, &[Join::Unresolved]).is_none());
         assert_eq!(collect_runs(&same, &[Join::Split]).unwrap().len(), 2);
     }
