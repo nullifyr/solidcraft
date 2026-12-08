@@ -36,7 +36,7 @@ pub struct Side {
     nurbs: NurbsSurf,
     /// Optional analytic description.
     pub(crate) analytic: Option<Surf>,
-    /// [u_min, u_max, v_min, v_max].
+    /// `[u_min, u_max, v_min, v_max]`.
     pub(crate) domain: [f64; 4],
     /// Whether the patch closes on itself in u and in v (a seam).
     pub(crate) closed: [bool; 2],
@@ -2052,16 +2052,6 @@ fn subtract_rect(
     out
 }
 
-struct EdgeAdjCtx<'a> {
-    piece: &'a Piece,
-    strip_dom: (f64, f64, f64, f64),
-    su: f64,
-    sv: f64,
-    q1: V3,
-    q2: V3,
-    c_inv: [[f64; 2]; 2],
-}
-
 /// Necessary Bernstein box/normal separation check on local Krawczyk box `B`:
 /// returns `true` ONLY when `P(B)` is proved strictly disjoint from `conv(pts) ⊕ B_∞(0, pad)`
 /// via adaptive 4-level Bernstein subdivision (`boxes_apart` with exact `L∞` radius
@@ -2143,25 +2133,6 @@ fn local_box_strictly_apart(
 
 fn neg_bounds3(b: Bounds3) -> Bounds3 {
     [(-b[0].1, -b[0].0), (-b[1].1, -b[1].0), (-b[2].1, -b[2].0)]
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PieceDisjoint {
-    Apart,
-    NeedSplit,
-    MidHit,
-}
-
-enum RayDisjoint {
-    Box {
-        bu: (f64, f64),
-        bv: (f64, f64),
-        u_dual: V3,
-        v_dual: V3,
-        n: V3,
-    },
-    MidHit,
-    None,
 }
 
 fn add_ivl_inv(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
@@ -2376,7 +2347,7 @@ mod tests {
             Side::with_hom_pieces(patch, 0, patch.bezier_pieces(0).unwrap(), None).unwrap()
         };
         for single_span in [false, true] {
-            let slit = tube(2.0_f64.powi(-45), single_span);
+            let slit = tube(det::powi(2.0, -45), single_span);
             let closed = tube(0.0, single_span);
             assert!(slit.closed()[0]);
             assert!(!make_side(&slit).eligible_for_certified_ellipse_clip());

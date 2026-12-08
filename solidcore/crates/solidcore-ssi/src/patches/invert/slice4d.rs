@@ -246,8 +246,11 @@ pub fn certify_surface_pair_slice_4d(
         ];
         let (m, _) = contraction_matrix::<_, 4>(
             |i, j| {
+                let Some((row, col)) = c_inv.get(i).zip(j_cols.get(j)) else {
+                    return (f64::NAN, f64::NAN);
+                };
                 let mut sum = (0.0, 0.0);
-                for (&ck, &jk) in c_inv[i].iter().zip(&j_cols[j]) {
+                for (&ck, &jk) in row.iter().zip(col) {
                     sum = add_ivl_inv(sum, scale_ivl_inv(ck, jk));
                 }
                 if i == j {
