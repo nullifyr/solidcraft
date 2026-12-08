@@ -30,6 +30,7 @@
 mod algebraic;
 pub mod bernstein_events;
 mod coincide;
+pub mod curved_clip;
 mod densify;
 pub mod ellipse_events;
 pub mod field;

@@ -9,6 +9,8 @@
 //! insertion (`split_srf`), which keeps the parameters.
 
 use crate::patches::geom3::{Frame, V3};
+use crate::patches::invert::Side;
+use crate::patches::piece::H;
 use crate::patches::surface3::Surf;
 use crate::patches::Patch;
 use solidcore::geom::extent2d::Extent2d;
@@ -223,6 +225,50 @@ fn lies_on(patch: &Patch, surf: &Surf) -> bool {
                 .is_some_and(|[x, y, z]| surf.dist(V3::new(x, y, z)) <= ON_ANALYTIC * size)
         })
     })
+}
+
+/// Build a certified [`Side`] directly from a `solidcore` NURBS surface's
+/// authoritative homogeneous control net (`[X, Y, Z, W]`) without going
+/// through the rounded Cartesian `P = H / W` projection path.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] if any weight is non-positive or mixed rationality;
+/// [`Error::Ssi`] if the homogeneous net or knot vectors fail validation.
+pub fn side_from_nurb(net: &NurbSurface, index: usize) -> Result<Side, Error> {
+    let rational = net.is_rational();
+    let (u_degree, v_degree) = net.degrees();
+    let mut hom = Vec::new();
+    for row in net.rows() {
+        for c in row {
+            if rational {
+                if c.w == NOW || !(c.w > 0.0 && c.w.is_finite()) {
+                    return Err(Error::Unsupported(
+                        "a rational net with a weight that is not positive",
+                    ));
+                }
+                hom.push([c.x, c.y, c.z, c.w]);
+            } else {
+                if c.w != NOW {
+                    return Err(Error::Unsupported(
+                        "a non-rational net with an unexpected rational weight",
+                    ));
+                }
+                let pt: H = [c.x, c.y, c.z, 1.0];
+                hom.push(pt);
+            }
+        }
+    }
+    Ok(Side::from_homogeneous(
+        u_degree,
+        v_degree,
+        net.n() + 1,
+        net.m() + 1,
+        &hom,
+        net.u_knots(),
+        net.v_knots(),
+        index,
+    )?)
 }
 
 /// `surface` over `domain` as an `ssi` patch whose (u, v) are the surface's own: its

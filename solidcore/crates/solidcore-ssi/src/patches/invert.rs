@@ -59,6 +59,140 @@ impl Side {
         Self::with_hom_pieces(patch, index, patch.bezier_pieces(index)?, None)
     }
 
+    /// Construct a certified surface context directly from an authoritative
+    /// homogeneous rational B-spline control net (`[w*x, w*y, w*z, w]` in
+    /// u-major / v-minor order) without going through Cartesian `P = H / W`
+    /// round-tripping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_homogeneous(
+        u_degree: usize,
+        v_degree: usize,
+        u_count: usize,
+        v_count: usize,
+        hom_poles: &[H],
+        u_knots: &[f64],
+        v_knots: &[f64],
+        index: usize,
+    ) -> Result<Self, Error> {
+        Self::from_homogeneous_with_err(
+            u_degree, v_degree, u_count, v_count, hom_poles, None, u_knots, v_knots, index,
+        )
+    }
+
+    /// Construct a certified surface context from an authoritative homogeneous
+    /// control net with optional per-control-point outward componentwise
+    /// uncertainty bounds `hom_errs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_homogeneous_with_err(
+        u_degree: usize,
+        v_degree: usize,
+        u_count: usize,
+        v_count: usize,
+        hom_poles: &[H],
+        hom_errs: Option<&[[f64; 4]]>,
+        u_knots: &[f64],
+        v_knots: &[f64],
+        index: usize,
+    ) -> Result<Self, Error> {
+        let expected = u_count
+            .checked_mul(v_count)
+            .ok_or_else(|| Error::BadPatch(format!("patch {index}: control net count overflow")))?;
+        if hom_poles.len() != expected {
+            return Err(Error::BadPatch(format!(
+                "patch {index}: expected {expected} homogeneous poles, got {}",
+                hom_poles.len()
+            )));
+        }
+        if let Some(errs) = hom_errs {
+            if errs.len() != hom_poles.len() {
+                return Err(Error::BadPatch(format!(
+                    "patch {index}: homogeneous error count does not match pole count"
+                )));
+            }
+        }
+        let mut poles = Vec::new();
+        let mut weights = Vec::new();
+        let mut hom_ivls = Vec::new();
+        for (k, &h) in hom_poles.iter().enumerate() {
+            if !(h.iter().all(|v| v.is_finite()) && h[3] > 0.0) {
+                return Err(Error::BadPatch(format!(
+                    "patch {index}: non-finite or non-positive homogeneous weight at pole {k}"
+                )));
+            }
+            let ivl = if let Some(errs) = hom_errs {
+                let e = errs.get(k).copied().ok_or_else(|| {
+                    Error::BadPatch(format!("patch {index}: missing homogeneous error at {k}"))
+                })?;
+                if !e.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                    return Err(Error::BadPatch(format!(
+                        "patch {index}: invalid homogeneous error bound at pole {k}"
+                    )));
+                }
+                let w_lo = sub_dn(h[3], e[3]);
+                let w_hi = add_up(h[3], e[3]);
+                if !(w_lo > 0.0 && w_hi.is_finite()) {
+                    return Err(Error::BadPatch(format!(
+                        "patch {index}: weight enclosure at pole {k} is not strictly positive"
+                    )));
+                }
+                [
+                    (sub_dn(h[0], e[0]), add_up(h[0], e[0])),
+                    (sub_dn(h[1], e[1]), add_up(h[1], e[1])),
+                    (sub_dn(h[2], e[2]), add_up(h[2], e[2])),
+                    (w_lo, w_hi),
+                ]
+            } else {
+                [(h[0], h[0]), (h[1], h[1]), (h[2], h[2]), (h[3], h[3])]
+            };
+            let px = h[0] / h[3];
+            let py = h[1] / h[3];
+            let pz = h[2] / h[3];
+            if !(px.is_finite() && py.is_finite() && pz.is_finite()) {
+                return Err(Error::BadPatch(format!(
+                    "patch {index}: projected Cartesian pole {k} is not finite"
+                )));
+            }
+            poles.push([px, py, pz]);
+            weights.push(h[3]);
+            hom_ivls.push(ivl);
+        }
+        let patch = Patch {
+            u_degree,
+            v_degree,
+            u_count,
+            v_count,
+            poles,
+            weights: Some(weights),
+            u_knots: u_knots.to_vec(),
+            v_knots: v_knots.to_vec(),
+            analytic: None,
+        };
+        let pieces = patch.bezier_pieces_from_hom(index, hom_poles, &hom_ivls)?;
+        Self::with_hom_pieces(&patch, index, pieces, Some((hom_poles, &hom_ivls)))
+    }
+
+    /// The patch's knot domain `[u_min, u_max, v_min, v_max]`.
+    #[must_use]
+    pub fn domain(&self) -> [f64; 4] {
+        self.domain
+    }
+
+    /// Whether the patch is flagged as closed along `[u, v]`.
+    #[must_use]
+    pub fn closed(&self) -> [bool; 2] {
+        self.closed
+    }
+
+    /// The rational Bézier pieces and their homogeneous enclosures.
+    pub(crate) fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    /// Whether interior knot interfaces were proved exact `C^0` continuous.
+    pub(crate) fn interior_exact(&self) -> bool {
+        self.interior_exact
+    }
+
     pub(crate) fn with_pieces(
         patch: &Patch,
         index: usize,
@@ -574,7 +708,7 @@ impl Side {
     /// Returns the exact domain period along `axis` (`0` = `u`, `1` = `v`) ONLY when
     /// the surface is proved exact `C^0` continuous across every interior knot AND across
     /// the closed periodic seam (`seam_jump == 0.0`) with a bit-exact period span.
-    fn can_wrap_axis(&self, axis: usize) -> Option<f64> {
+    pub(crate) fn can_wrap_axis(&self, axis: usize) -> Option<f64> {
         if !self.interior_exact {
             return None;
         }
