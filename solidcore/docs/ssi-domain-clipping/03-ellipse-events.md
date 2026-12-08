@@ -48,3 +48,10 @@ a cluster with an approximate root. These possible-root intervals are
 not proof of a common root between two different residual polynomials.
 
 See [Farouki and Rajan, Algorithms for polynomials in Bernstein form (1988)](https://doi.org/10.1016/0167-8396(88)90016-7).
+
+The encoded π/2 split and 2π bounds can be verified without a trigonometric
+library. In Machin's identity π/2=8 arctan(1/5)−2 arctan(1/239), take the
+consecutive 40- and 41-term alternating rational sums for each arctangent
+and then combine bounds with their signs. This confirms the stored
+split's remainder is smaller than 2⁻¹⁰⁵ and the two directed 2π constants
+strictly contain the exact period.

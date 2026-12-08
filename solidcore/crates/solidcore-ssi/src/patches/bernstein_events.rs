@@ -4,6 +4,9 @@ use super::piece::{add_dn, add_up, mul_dn, mul_up, sub_dn, sub_up};
 
 type Interval = (f64, f64);
 
+const MAX_DEPTH: usize = 52;
+const BUDGET: usize = 20_000;
+
 /// Contains at most one root of any consistent polynomial. If both
 /// bracket endpoints have strictly opposite signs, a root is guaranteed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,6 +65,9 @@ fn halve(b: &[Interval]) -> Option<(Vec<Interval>, Vec<Interval>)> {
                     add_up(mul_up(0.5, a.1), mul_up(0.5, z.1)),
                 )
             };
+            if !h.0.is_finite() || !h.1.is_finite() || h.0 > h.1 {
+                return None;
+            }
             *work.get_mut(i)? = h;
         }
         work.pop();
@@ -90,8 +96,6 @@ pub fn isolate_possible_roots(c: &[Interval], max_width: f64) -> Option<Vec<Root
     {
         return None;
     }
-    const MAX_DEPTH: usize = 52;
-    const BUDGET: usize = 20_000;
     let mut stack = vec![(c.to_vec(), 0.0, 1.0, 0)];
     let mut examined = 0;
     let mut found: Vec<(RootBracket, i8, i8, i8)> = Vec::new();

@@ -265,7 +265,7 @@ mod tests {
         // A true coefficient A=2^-110 in this interval and C=A/2 would
         // give roots ±π/3. Nonzero C with an uncertain amplitude cannot
         // authorize a root-free result.
-        let e = 2.0_f64.powi(-110);
+        let e = det::powi(2.0, -110);
         assert_eq!(
             plane_events((-8.0 * e, 10.0 * e), (0.0, 0.0), (e / 2.0, e / 2.0)),
             None
@@ -294,8 +294,8 @@ mod tests {
 
     #[test]
     fn nominal_ellipse_events_do_not_certify_a_nearby_ellipse() {
-        let r = 1.0 + 2.0_f64.powi(-40);
-        let c = 5.0 + 2.0_f64.powi(-39);
+        let r = 1.0 + det::powi(2.0, -40);
+        let c = 5.0 + det::powi(2.0, -39);
         // A dyadic threshold strictly between the two support values.
         assert!(5.0 < c && c < 5.0 * r);
         assert_eq!(
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn grazing_micro_arc_has_two_roots_not_one() {
-        let c = 1.0 - 2.0_f64.powi(-50);
+        let c = 1.0 - det::powi(2.0, -50);
         assert!(matches!(
             plane_events((1.0, 1.0), (0.0, 0.0), (c, c)),
             Some(PlaneEvents::Two(_))
