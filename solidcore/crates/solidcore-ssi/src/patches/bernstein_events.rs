@@ -167,6 +167,16 @@ mod tests {
     }
 
     #[test]
+    fn subnormal_rounding_cannot_prune_negative_dip() {
+        let m = f64::from_bits(1);
+        let c = [11.0, 14.0, -5.0, 23.0, -28.0, 22.0].map(|x| (x * m, x * m));
+        // The exact degree-five value at 3/4 is -13*m/1024, while
+        // both endpoint coefficients are positive. Refusal is safe;
+        // proving an empty root set would be false.
+        assert!(!isolate_possible_roots(&c, 1e-9).is_some_and(|r| r.is_empty()));
+    }
+
+    #[test]
     fn double_root_refuses_instead_of_collapsing_the_cluster() {
         assert!(isolate_possible_roots(&[(1.0, 1.0), (-1.0, -1.0), (1.0, 1.0)], 1e-9).is_none());
     }

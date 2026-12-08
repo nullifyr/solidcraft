@@ -293,6 +293,32 @@ mod tests {
     }
 
     #[test]
+    fn nominal_ellipse_events_do_not_certify_a_nearby_ellipse() {
+        let r = 1.0 + 2.0_f64.powi(-40);
+        let c = 5.0 + 2.0_f64.powi(-39);
+        // A dyadic threshold strictly between the two support values.
+        assert!(5.0 < c && c < 5.0 * r);
+        assert_eq!(
+            plane_events((3.0, 3.0), (4.0, 4.0), (c, c)),
+            Some(PlaneEvents::None)
+        );
+        assert!(matches!(
+            plane_events((3.0 * r, 3.0 * r), (4.0 * r, 4.0 * r), (c, c)),
+            Some(PlaneEvents::Two(_))
+        ));
+        // Even a full 4096-sample nominal placement pass cannot discover
+        // the nearby actual ellipse's excluded cap, which lies between nodes.
+        for i in 0..4096 {
+            let t = TAU_DN * f64::from(i) / 4096.0;
+            let e = (r, r);
+            assert_eq!(
+                sign_at(mul((3.0, 3.0), e), mul((4.0, 4.0), e), (c, c), t),
+                Some(-1)
+            );
+        }
+    }
+
+    #[test]
     fn grazing_micro_arc_has_two_roots_not_one() {
         let c = 1.0 - 2.0_f64.powi(-50);
         assert!(matches!(
