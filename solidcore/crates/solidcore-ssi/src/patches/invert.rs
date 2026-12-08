@@ -53,11 +53,10 @@ pub struct Side {
 }
 
 impl Side {
-    /// The patch, with its Bézier pieces (made once by the caller, who has them).
     /// Construct an inversion certificate context from the authoritative
     /// Cartesian patch and its own homogeneous extraction enclosures.
     pub fn from_patch(patch: &Patch, index: usize) -> Result<Self, Error> {
-        Self::with_pieces(patch, index, patch.bezier_pieces(index)?)
+        Self::with_hom_pieces(patch, index, patch.bezier_pieces(index)?, None)
     }
 
     pub(crate) fn with_pieces(
@@ -65,7 +64,7 @@ impl Side {
         index: usize,
         pieces: Vec<Piece>,
     ) -> Result<Self, Error> {
-        Self::with_hom_pieces(patch, index, pieces, None)
+        Self::make_with_pieces(patch, index, pieces, None, false)
     }
 
     /// The patch, with its Bézier pieces and optional authoritative homogeneous
@@ -76,6 +75,16 @@ impl Side {
         index: usize,
         pieces: Vec<Piece>,
         hom_net: Option<(&[H], &[HIvl])>,
+    ) -> Result<Self, Error> {
+        Self::make_with_pieces(patch, index, pieces, hom_net, true)
+    }
+
+    fn make_with_pieces(
+        patch: &Patch,
+        index: usize,
+        pieces: Vec<Piece>,
+        hom_net: Option<(&[H], &[HIvl])>,
+        certify: bool,
     ) -> Result<Self, Error> {
         if pieces.is_empty() {
             return Err(Error::BadPatch(format!("patch {index} has no pieces")));
@@ -96,9 +105,14 @@ impl Side {
             ))
         })?;
         let closed = patch.closed();
-        let collapsed = detect_collapsed_edges(patch, &pieces, domain, hom_net);
-        let (interior_exact, u_seam_jump, v_seam_jump) =
-            check_pieces_continuity(patch, &pieces, domain, closed, size, hom_net);
+        let (collapsed, interior_exact, u_seam_jump, v_seam_jump) = if certify {
+            let collapsed = detect_collapsed_edges(patch, &pieces, domain, hom_net);
+            let (cont, uj, vj) =
+                check_pieces_continuity(patch, &pieces, domain, closed, size, hom_net);
+            (collapsed, cont, uj, vj)
+        } else {
+            ([false; 4], false, f64::INFINITY, f64::INFINITY)
+        };
         Ok(Side {
             index,
             pieces,
@@ -209,18 +223,12 @@ impl Side {
             .nurbs
             .closest(Exact3::new(p[0], p[1], p[2]), f64::INFINITY)?;
         // Newton from the certified hit runs on past the boundary where it must.
-        // Where it does not reproduce the point the parameters are unknown: never
-        // accept a closest point on a smooth region or non-collapsed boundary edge
-        // (an ill-conditioned patch can pass a residual check while turning outside
-        // into inside). Only accept `hit` directly on a verified collapsed pole/apex
-        // edge where Newton's Jacobian is algebraically singular.
+        // Where it does not reproduce the point the parameters are unknown: not
+        // the hit's, which a point outside the patch has clamped to its boundary,
+        // and which would read as inside it (spurious curves on two overlapping
+        // sphere patches, ssi-corpus c6_spheres_overlap).
         match self.newton_from(p, hit.u, hit.v) {
             Some((uv, true)) => Some(uv),
-            _ if self.on_collapsed_edge((hit.u, hit.v))
-                && norm(sub(self.at(hit.u, hit.v).0, p)) <= 1e-12 * self.size =>
-            {
-                Some((hit.u, hit.v))
-            }
             _ => None,
         }
     }
@@ -243,14 +251,13 @@ impl Side {
         Some(uv)
     }
 
-    /// Parameters a little outside the domain clamped onto a proved collapsed
-    /// pole/apex edge, when the clamped pole names the same point `p`: never
-    /// proximity-snaps an ordinary non-collapsed boundary edge.
+    /// Parameters a little outside the domain clamped into it, when the
+    /// clamped ones name the same point p (to the inversion's own 1e-9 of the
+    /// patch): on a collapsed edge any u names the pole.
     pub fn clamped(&self, p: V3, (u, v): (f64, f64)) -> Option<(f64, f64)> {
         let d = self.domain;
         let uv = (u.clamp(d[0], d[1]), v.clamp(d[2], d[3]));
-        (self.on_collapsed_edge(uv) && norm(sub(self.at(uv.0, uv.1).0, p)) <= 1e-9 * self.size)
-            .then_some(uv)
+        (norm(sub(self.at(uv.0, uv.1).0, p)) <= 1e-9 * self.size).then_some(uv)
     }
 
     /// Conditional outward upper bound on the normalized domain-margin error of an
@@ -1635,7 +1642,8 @@ impl Side {
         }
     }
 
-    /// Whether `(u, v)` lies on one of the patch's proved collapsed pole/apex edges.
+    /// Whether `(u, v)` is within the legacy parameter tolerance of a proved collapsed edge.
+    /// This does not prove the query parameter is exactly on that edge.
     pub fn on_collapsed_edge(&self, (u, v): (f64, f64)) -> bool {
         let d = self.domain;
         let (su, sv) = ((d[1] - d[0]).abs().max(1.0), (d[3] - d[2]).abs().max(1.0));
@@ -2363,8 +2371,9 @@ mod tests {
             v_knots: vec![0.0, 0.0, 1.0, 1.0],
             analytic: None,
         };
-        let make_side =
-            |patch: &Patch| Side::with_pieces(patch, 0, patch.bezier_pieces(0).unwrap()).unwrap();
+        let make_side = |patch: &Patch| {
+            Side::with_hom_pieces(patch, 0, patch.bezier_pieces(0).unwrap(), None).unwrap()
+        };
         for single_span in [false, true] {
             let slit = tube(2.0_f64.powi(-45), single_span);
             let closed = tube(0.0, single_span);
@@ -2447,7 +2456,7 @@ mod tests {
             analytic: None,
         };
         let pieces = patch.bezier_pieces(0).unwrap();
-        let side = Side::with_pieces(&patch, 0, pieces).unwrap();
+        let side = Side::with_hom_pieces(&patch, 0, pieces, None).unwrap();
         let p = [delta * delta, 0.5, 4.0 * delta * delta];
         assert!(
             side.conditional_margin_err(p, (-delta, 0.5)).is_none(),
@@ -2499,7 +2508,7 @@ mod tests {
             analytic: None,
         };
         let pieces = patch.bezier_pieces(0).unwrap();
-        let side = Side::with_pieces(&patch, 0, pieces).unwrap();
+        let side = Side::with_hom_pieces(&patch, 0, pieces, None).unwrap();
         let p_off = [delta * delta, 0.5, -delta * delta * delta];
         assert!(
             side.conditional_margin_err(p_off, (delta, 0.5)).is_none(),
@@ -2543,7 +2552,7 @@ mod tests {
             analytic: None,
         };
         let pieces = patch.bezier_pieces(0).unwrap();
-        let side = Side::with_pieces(&patch, 0, pieces).unwrap();
+        let side = Side::with_hom_pieces(&patch, 0, pieces, None).unwrap();
         let e = det::powi(2.0, -13);
         let p = [0.5, 0.5, -2.0 * e];
         assert!(
@@ -2627,7 +2636,7 @@ mod tests {
             analytic: None,
         };
         let pieces = patch.bezier_pieces(0).unwrap();
-        let side = Side::with_pieces(&patch, 0, pieces).unwrap();
+        let side = Side::with_hom_pieces(&patch, 0, pieces, None).unwrap();
         let p_target = [0.0, 0.5, 0.0];
         let err = side.conditional_margin_err(p_target, (delta, 0.5));
         assert!(
