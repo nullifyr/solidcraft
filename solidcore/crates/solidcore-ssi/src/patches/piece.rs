@@ -346,15 +346,6 @@ impl Piece {
         }
     }
 
-    /// Attaches a certified preprocessing error bound relative to the authoritative `Patch`.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_hom_err(mut self, hom_err: [f64; 4]) -> Piece {
-        self.hom_err = hom_err;
-        self.c_err = None;
-        self
-    }
-
     /// Attaches both per-piece max and per-control-point certified preprocessing error bounds.
     #[must_use]
     pub(crate) fn with_hom_errs(
@@ -378,7 +369,7 @@ impl Piece {
     /// Whether every homogeneous control point of this piece was extracted bit-exactly
     /// with ZERO rounding from the authoritative input `Patch` (`hom_err == [0.0; 4]`).
     #[inline]
-    pub(crate) fn is_exact_from_patch(&self) -> bool {
+    pub fn is_exact_from_patch(&self) -> bool {
         self.hom_err == [0.0; 4]
     }
 
