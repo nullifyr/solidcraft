@@ -30,7 +30,7 @@
 
 use std::collections::VecDeque;
 
-use solidcore::geom::expansion::{two_product as two_prod_exact, two_sum as two_sum_exact};
+use solidcore::geom::expansion::{self, two_product as two_prod_exact, two_sum as two_sum_exact};
 use solidcore::geom::krawczyk::contraction_matrix;
 
 use super::invert::Side;
@@ -1480,7 +1480,6 @@ fn certify_point_slice_3d(
     y_center: [f64; 3],
     parent_box: Option<(Box3, [f64; 2])>,
 ) -> Option<(Box3, Box3)> {
-    let (c_inv, _) = slice_preconditioner_and_tangent(sides, axis, t, y_center)?;
     let uv = pack_uv(axis, t, y_center);
     let pa = eval_ivl_with_collar(&sides[0], uv[0], uv[1])?;
     let pb = eval_ivl_with_collar(&sides[1], uv[2], uv[3])?;
@@ -1489,6 +1488,20 @@ fn certify_point_slice_3d(
         ivl_sub(pa[1], pb[1]),
         ivl_sub(pa[2], pb[2]),
     ];
+    certify_point_slice_3d_with_g0(sides, axis, t, y_center, g0, parent_box)
+}
+
+/// Core 3×3 Krawczyk slice certification around `y_center` at fixed `t` using a caller-supplied
+/// verified outward enclosure `g0 ⊇ {G(y_center; t)}` (standard interval or exact expansion).
+fn certify_point_slice_3d_with_g0(
+    sides: &[Side; 2],
+    axis: SweepAxis,
+    t: f64,
+    y_center: [f64; 3],
+    g0: Bounds3,
+    parent_box: Option<(Box3, [f64; 2])>,
+) -> Option<(Box3, Box3)> {
+    let (c_inv, _) = slice_preconditioner_and_tangent(sides, axis, t, y_center)?;
     let neg_c_g0 = ivl_neg3(mat3_mul_ivl3(c_inv, g0));
     let r0 = [
         ivl_mag(neg_c_g0[0]),
@@ -1519,9 +1532,9 @@ fn certify_point_slice_3d(
 
     let mut rad = [0.0_f64; 3];
     for (slot, (&r0_i, &yc)) in rad.iter_mut().zip(r0.iter().zip(&y_center)) {
-        // Allow sub-ULP radii around `y_center` (for wall-centered displacement proofs);
-        // `deriv_bounds_with_collar` evaluates on the outward-rounded enclosing box.
-        let floor = mul_up(4.0 * f64::EPSILON, r0_i).max(1e-22 * yc.abs().max(1.0));
+        // Allow deep sub-ULP radii around `y_center` (for wall-centered displacement proofs down
+        // past `2^-60`); `deriv_bounds_projected_with_collar` evaluates on an enclosing box.
+        let floor = mul_up(4.0 * f64::EPSILON, r0_i).max(1e-100 * yc.abs().max(1.0));
         *slot = mul_up(4.0, r0_i).max(floor);
     }
 
@@ -1793,18 +1806,435 @@ fn collect_non_sweep_wall_events(
     let mut out = Vec::new();
     for root in all_roots {
         let raw_t = root.root_box[0];
+        // 1. Disjoint from `span`: root is proved strictly outside `span` => omit.
         if raw_t.1 < span[0] || raw_t.0 > span[1] {
             continue;
         }
-        let clamped_t = [raw_t.0.max(span[0]), raw_t.1.min(span[1])];
-        out.push(CertifiedTrimEvent {
-            wall,
-            t_bracket: clamped_t,
-            uv_box: wsys.unpack_uv_box(root.root_box),
-            crossing_sign: root.crossing_sign,
-        });
+        // 2. Entire exact root enclosure lies inside `span`: proved in-span => emit unclamped.
+        if raw_t.0 >= span[0] && raw_t.1 <= span[1] {
+            out.push(CertifiedTrimEvent {
+                wall,
+                t_bracket: [raw_t.0, raw_t.1],
+                uv_box: wsys.unpack_uv_box(root.root_box),
+                crossing_sign: root.crossing_sign,
+            });
+            continue;
+        }
+        // 3. Straddles BOTH endpoints of `span` => fail closed.
+        if raw_t.0 < span[0] && raw_t.1 > span[1] {
+            return Err(ClipRefusal::UnresolvedTrimEvent {
+                wall,
+                t_interval: [raw_t.0, raw_t.1],
+                reason: "trim-event bracket spans beyond both sweep endpoints",
+            });
+        }
+        // 4. Straddles ONE endpoint (`span[0]` or `span[1]`): never clamp without proof;
+        //    independently prove monotonicity on the extended branch plus exact endpoint sign,
+        //    or refuse fail-closed.
+        let is_start = raw_t.0 < span[0];
+        if let Some(ev) =
+            resolve_straddling_endpoint_root(sides, axis, span, tube, wsys, root, is_start)?
+        {
+            out.push(ev);
+        }
     }
     Ok(out)
+}
+
+/// Certified sign of `w(t_e) = y*_m(t_e) - wall_val` on our branch at a sweep endpoint `t_e`.
+#[derive(Clone, Copy, Debug)]
+enum EndpointWallSign {
+    /// Proved exact `G(y_wall; t_e) == 0` with `y_wall` inside the uniqueness box (`t* == t_e`).
+    ExactZero([f64; 3]),
+    /// Proved strict nonzero sign (`-1` or `+1`) of `y*_m(t_e) - wall_val`.
+    Strict(i8),
+    /// Could not prove strict sign or exact zero at `t_e`.
+    Unresolved,
+}
+
+/// Independently decide whether a root `root` whose outward enclosure `raw_t = [t_lo, t_hi]`
+/// straddles a single endpoint `t_e ∈ {span[0], span[1]}` lies strictly outside `span` (`Ok(None)`),
+/// inside `span` (`Ok(Some(ev))`), or is unproved (`Err(UnresolvedTrimEvent)`).
+fn resolve_straddling_endpoint_root(
+    sides: &[Side; 2],
+    axis: SweepAxis,
+    span: [f64; 2],
+    tube: &[TubeSegment],
+    wsys: WallSystem,
+    root: Certified3DRoot,
+    is_start: bool,
+) -> Result<Option<CertifiedTrimEvent>, ClipRefusal> {
+    let raw_t = root.root_box[0];
+    let t_e = if is_start { span[0] } else { span[1] };
+    let refuse_unproved = |reason: &'static str| -> ClipRefusal {
+        ClipRefusal::UnresolvedTrimEvent {
+            wall: wsys.wall,
+            t_interval: [raw_t.0, raw_t.1],
+            reason,
+        }
+    };
+    if !(raw_t.0 < raw_t.1) {
+        return Err(refuse_unproved(
+            "degenerate endpoint-straddling trim-event bracket",
+        ));
+    }
+    let Some(seg_e) = (if is_start { tube.first() } else { tube.last() }) else {
+        return Err(ClipRefusal::PartitionAssemblyRefused(
+            "missing endpoint tube segment",
+        ));
+    };
+
+    // 1. Certify an extended parametric Krawczyk tube segment `ext_seg` over `I_ext = [raw_t.0, raw_t.1]`
+    //    covering BOTH `t_e` and `t*`, glue it to `seg_e` at `t_e`, verify `ext_seg` owns `root`,
+    //    and certify strict monotonicity of `w(t) = y*_m(t) - wall_val` over all of `I_ext`.
+    let guess_mid = seg_e.predict(0.5 * (raw_t.0 + raw_t.1));
+    let Some(ext_seg) = try_certify_tube_segment(sides, axis, [raw_t.0, raw_t.1], guess_mid) else {
+        return Err(refuse_unproved(
+            "trim-event bracket straddles sweep endpoint and branch continuation across endpoint failed",
+        ));
+    };
+    if ext_seg.det_jy_sign != seg_e.det_jy_sign {
+        return Err(refuse_unproved(
+            "extended endpoint tube segment disagreed on Jacobian orientation",
+        ));
+    }
+    let sec_e = seg_e.section_at(t_e);
+    let sec_ext = ext_seg.section_at(t_e);
+    let hull_e = box3_hull(sec_e, sec_ext);
+    let uv_e = pack_uv_box(axis, (t_e, t_e), hull_e);
+    if !pieces_interface_continuous(&sides[0], uv_e[0], uv_e[1])
+        || !pieces_interface_continuous(&sides[1], uv_e[2], uv_e[3])
+    {
+        return Err(refuse_unproved(
+            "endpoint-straddling trim event meets an uncertified interior knot interface",
+        ));
+    }
+    let glued = box3_contained(sec_e, ext_seg.outer_box)
+        || box3_contained(sec_ext, seg_e.outer_box)
+        || verify_slice_uniqueness_on_hull(
+            sides,
+            axis,
+            t_e,
+            ext_seg.t_interval,
+            hull_e,
+            ext_seg.c_inv,
+        )
+        || verify_slice_uniqueness_on_hull(sides, axis, t_e, seg_e.t_interval, hull_e, seg_e.c_inv);
+    if !glued {
+        return Err(refuse_unproved(
+            "could not prove branch gluing across sweep endpoint for straddling trim event",
+        ));
+    }
+
+    // Confirm `ext_seg` owns the certified root `q*`, tying `w(t*) = 0` strictly to `ext_seg`'s branch.
+    let (Some(&bw), Some(&b1), Some(&b2)) = (
+        ext_seg.outer_box.get(wsys.wall_y_pos),
+        ext_seg.outer_box.get(wsys.q12_to_y[0]),
+        ext_seg.outer_box.get(wsys.q12_to_y[1]),
+    ) else {
+        return Err(ClipRefusal::InvalidInput(
+            "wall coordinate index out of bounds",
+        ));
+    };
+    if !(ivl_contained((wsys.wall_val, wsys.wall_val), bw)
+        && ivl_contained(root.root_box[1], b1)
+        && ivl_contained(root.root_box[2], b2))
+    {
+        return Err(refuse_unproved(
+            "straddling trim event could not be tied to the extended endpoint branch",
+        ));
+    }
+
+    // Certify strict monotonicity `dw/dt` over ALL of `I_ext = [raw_t.0, raw_t.1]`.
+    let Some(slope_bounds) = certify_segment_slope_bounds(sides, axis, &ext_seg) else {
+        return Err(refuse_unproved(
+            "could not certify branch derivative bounds across straddling endpoint bracket",
+        ));
+    };
+    let Some(&w_slope) = slope_bounds.get(wsys.wall_y_pos) else {
+        return Err(ClipRefusal::InvalidInput(
+            "wall slope coordinate index out of bounds",
+        ));
+    };
+    let s_mono: i8 = if w_slope.0 > 0.0 {
+        1
+    } else if w_slope.1 < 0.0 {
+        -1
+    } else {
+        return Err(refuse_unproved(
+            "trim coordinate not proved strictly monotone across straddling endpoint bracket",
+        ));
+    };
+    if s_mono != root.crossing_sign {
+        return Err(ClipRefusal::PartitionAssemblyRefused(
+            "extended endpoint monotonicity sign disagreed with certified crossing sign",
+        ));
+    }
+
+    // 2. Certify exact sign (or exact zero) of `w(t_e) = y*_m(t_e) - wall_val` at `t_e`.
+    let Some(shared_outer) = box3_intersect(ext_seg.outer_box, seg_e.outer_box) else {
+        return Err(refuse_unproved(
+            "extended and span endpoint tube boxes did not intersect",
+        ));
+    };
+    let ep_sign = certify_endpoint_wall_sign(sides, axis, &ext_seg, shared_outer, t_e, wsys);
+
+    // 3. Deduce exact in-span vs out-of-span existence from monotonicity + endpoint sign.
+    match ep_sign {
+        EndpointWallSign::ExactZero(y_exact) => {
+            // Proved `w(t_e) == 0` on the monotone branch => `t* == t_e` exactly (in `span`).
+            let y_box = [
+                (y_exact[0], y_exact[0]),
+                (y_exact[1], y_exact[1]),
+                (y_exact[2], y_exact[2]),
+            ];
+            Ok(Some(CertifiedTrimEvent {
+                wall: wsys.wall,
+                t_bracket: [t_e, t_e],
+                uv_box: pack_uv_box(axis, (t_e, t_e), y_box),
+                crossing_sign: s_mono,
+            }))
+        }
+        EndpointWallSign::Strict(s_e) => {
+            if is_start {
+                if s_e == s_mono {
+                    // `w` monotone with sign `s_mono`, `w(t*) = 0`, `sign(w(t_start)) == s_mono`
+                    // => `t* < t_start` strictly outside `span`!
+                    Ok(None)
+                } else {
+                    // `sign(w(t_start)) == -s_mono` => `t* > t_start` strictly inside `span`!
+                    if !(raw_t.1 > t_e && raw_t.1 <= span[1]) {
+                        return Err(ClipRefusal::PartitionAssemblyRefused(
+                            "endpoint sign contradicted root bracket bounds at sweep start",
+                        ));
+                    }
+                    let mut tightened = root.root_box;
+                    tightened[0] = (t_e, raw_t.1);
+                    Ok(Some(CertifiedTrimEvent {
+                        wall: wsys.wall,
+                        t_bracket: [t_e, raw_t.1],
+                        uv_box: wsys.unpack_uv_box(tightened),
+                        crossing_sign: s_mono,
+                    }))
+                }
+            } else if s_e == -s_mono {
+                // `w` monotone with sign `s_mono`, `w(t*) = 0`, `sign(w(t_end)) == -s_mono`
+                // => `t* > t_end` strictly outside `span`!
+                Ok(None)
+            } else {
+                // `sign(w(t_end)) == s_mono` => `t* < t_end` strictly inside `span`!
+                if !(raw_t.0 < t_e && raw_t.0 >= span[0]) {
+                    return Err(ClipRefusal::PartitionAssemblyRefused(
+                        "endpoint sign contradicted root bracket bounds at sweep end",
+                    ));
+                }
+                let mut tightened = root.root_box;
+                tightened[0] = (raw_t.0, t_e);
+                Ok(Some(CertifiedTrimEvent {
+                    wall: wsys.wall,
+                    t_bracket: [raw_t.0, t_e],
+                    uv_box: wsys.unpack_uv_box(tightened),
+                    crossing_sign: s_mono,
+                }))
+            }
+        }
+        EndpointWallSign::Unresolved => Err(refuse_unproved(
+            "trim-event bracket straddles sweep endpoint; in-span existence unproved",
+        )),
+    }
+}
+
+/// Certify an outward enclosure `[y'_0, y'_1, y'_2]` of `dy*/dt = -J_y^{-1} ∂_t G`
+/// holding at every smooth point of `seg.t_interval` along the branch inside `seg.outer_box`.
+fn certify_segment_slope_bounds(
+    sides: &[Side; 2],
+    axis: SweepAxis,
+    seg: &TubeSegment,
+) -> Option<Bounds3> {
+    let s = axis.index();
+    let o = axis.other_indices();
+    let uv_box = pack_uv_box(axis, (seg.t_interval[0], seg.t_interval[1]), seg.outer_box);
+    let (cjua_b, cjva_b) = deriv_bounds_projected_with_collar(
+        &sides[0],
+        uv_box[0].0,
+        uv_box[0].1,
+        uv_box[1].0,
+        uv_box[1].1,
+        Some(seg.c_inv),
+    )?;
+    let (cjub_b, cjvb_b) = deriv_bounds_projected_with_collar(
+        &sides[1],
+        uv_box[2].0,
+        uv_box[2].1,
+        uv_box[3].0,
+        uv_box[3].1,
+        Some(seg.c_inv),
+    )?;
+    let all_cols = [cjua_b, cjva_b, ivl_neg3(cjub_b), ivl_neg3(cjvb_b)];
+    let cj_cols = [
+        all_cols.get(o[0]).copied()?,
+        all_cols.get(o[1]).copied()?,
+        all_cols.get(o[2]).copied()?,
+    ];
+    let c_ds = all_cols.get(s).copied()?;
+
+    let mut c_phi = c_ds;
+    for (&yd, col) in seg.y_dot.iter().zip(&cj_cols) {
+        for (slot, &ck) in c_phi.iter_mut().zip(col) {
+            *slot = ivl_add(*slot, ivl_scale(yd, ck));
+        }
+    }
+    let b = [ivl_mag(c_phi[0]), ivl_mag(c_phi[1]), ivl_mag(c_phi[2])];
+    if !b.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let m = contraction_from_cj_3x3(cj_cols)?;
+
+    let mut dv = [
+        mul_up(2.0, b[0]).max(1e-30),
+        mul_up(2.0, b[1]).max(1e-30),
+        mul_up(2.0, b[2]).max(1e-30),
+    ];
+    for _ in 0..MAX_KRAWCZYK_INFLATIONS {
+        let mut step = [0.0_f64; 3];
+        let mut ok = true;
+        for ((st, row), (&b_i, &dv_i)) in step.iter_mut().zip(&m).zip(b.iter().zip(&dv)) {
+            let mut sum = 0.0_f64;
+            for (&entry, &dv_j) in row.iter().zip(&dv) {
+                sum = add_up(sum, mul_up(ivl_mag(entry), dv_j));
+            }
+            *st = sum;
+            if !(sum < mul_dn(0.5, dv_i) && add_up(b_i, sum) < dv_i) {
+                ok = false;
+            }
+        }
+        if ok {
+            return Some([
+                (sub_dn(seg.y_dot[0], dv[0]), add_up(seg.y_dot[0], dv[0])),
+                (sub_dn(seg.y_dot[1], dv[1]), add_up(seg.y_dot[1], dv[1])),
+                (sub_dn(seg.y_dot[2], dv[2]), add_up(seg.y_dot[2], dv[2])),
+            ]);
+        }
+        for ((slot, &b_i), &st_i) in dv.iter_mut().zip(&b).zip(&step) {
+            let need = add_up(b_i, st_i);
+            if !need.is_finite() {
+                return None;
+            }
+            if !(st_i < mul_dn(0.5, *slot) && need < *slot) {
+                let grown = mul_up(2.0, need).max(mul_up(2.0, st_i));
+                if grown > *slot {
+                    *slot = grown;
+                } else {
+                    *slot = mul_up(2.0, *slot);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Certify the exact sign (or exact zero) of `y*_m(t_e) - wall_val` at `t_e` inside `shared_outer`,
+/// using exact Shewchuk-expansion cross-multiplied residuals `W_B X_A - W_A X_B` when available
+/// so sub-ULP catastrophic cancellation (e.g. `[-1/2, -2*2^-60, +1/2]` at `t = 1/2`) is resolved
+/// without rounding loss.
+fn certify_endpoint_wall_sign(
+    sides: &[Side; 2],
+    axis: SweepAxis,
+    ext_seg: &TubeSegment,
+    shared_outer: Box3,
+    t_e: f64,
+    wsys: WallSystem,
+) -> EndpointWallSign {
+    let pred = ext_seg.predict(t_e);
+    let mut y_hat = newton_slice_y(sides, axis, t_e, pred).unwrap_or(pred);
+
+    // Refine `y_hat` by up to 4 Newton steps using exact-expansion residual midpoints (guess only,
+    // never trusted without exact zero or Krawczyk certification) so exact rational `f64` roots on
+    // rotated non-dyadic weights (e.g. weight 432) snap to 0 ULPs.
+    for _ in 0..4 {
+        let Some(g_exp) = exact_g_ivl_expansion(sides, axis, t_e, y_hat) else {
+            break;
+        };
+        if g_exp == [(0.0, 0.0); 3] {
+            break;
+        }
+        let Some((c_inv, _)) = slice_preconditioner_and_tangent(sides, axis, t_e, y_hat) else {
+            break;
+        };
+        let g_mid = [
+            0.5 * (g_exp[0].0 + g_exp[0].1),
+            0.5 * (g_exp[1].0 + g_exp[1].1),
+            0.5 * (g_exp[2].0 + g_exp[2].1),
+        ];
+        let mut next = y_hat;
+        let mut max_step = 0.0_f64;
+        for (slot, row) in next.iter_mut().zip(&c_inv) {
+            let d = dot(*row, g_mid);
+            if !d.is_finite() {
+                max_step = f64::NAN;
+                break;
+            }
+            *slot -= d;
+            max_step = max_step.max(d.abs());
+        }
+        if !max_step.is_finite() {
+            break;
+        }
+        y_hat = next;
+        if max_step == 0.0 {
+            break;
+        }
+    }
+
+    let mut y_wall = y_hat;
+    if let Some(slot) = y_wall.get_mut(wsys.wall_y_pos) {
+        *slot = wsys.wall_val;
+    }
+
+    let g0 = exact_g_ivl_expansion(sides, axis, t_e, y_wall).or_else(|| {
+        let uv = pack_uv(axis, t_e, y_wall);
+        let pa = eval_ivl_with_collar(&sides[0], uv[0], uv[1])?;
+        let pb = eval_ivl_with_collar(&sides[1], uv[2], uv[3])?;
+        Some([
+            ivl_sub(pa[0], pb[0]),
+            ivl_sub(pa[1], pb[1]),
+            ivl_sub(pa[2], pb[2]),
+        ])
+    });
+    let Some(g0) = g0 else {
+        return EndpointWallSign::Unresolved;
+    };
+
+    // Exact algebraic root right at `t_e`: `G(y_wall; t_e) == 0` AND `y_wall ∈ shared_outer`
+    // (uniqueness box of our branch) proves `y*(t_e) == y_wall`, hence `w(t_e) == 0` exactly.
+    let y_wall_box = [
+        (y_wall[0], y_wall[0]),
+        (y_wall[1], y_wall[1]),
+        (y_wall[2], y_wall[2]),
+    ];
+    if g0 == [(0.0, 0.0); 3] && box3_contained(y_wall_box, shared_outer) {
+        return EndpointWallSign::ExactZero(y_wall);
+    }
+
+    // Wall-centered 3×3 Krawczyk displacement proof inside `shared_outer`.
+    if let Some((_, k_delta)) = certify_point_slice_3d_with_g0(
+        sides,
+        axis,
+        t_e,
+        y_wall,
+        g0,
+        Some((shared_outer, ext_seg.t_interval)),
+    ) {
+        if let Some(&kd) = k_delta.get(wsys.wall_y_pos) {
+            if kd.0 > 0.0 {
+                return EndpointWallSign::Strict(1);
+            }
+            if kd.1 < 0.0 {
+                return EndpointWallSign::Strict(-1);
+            }
+        }
+    }
+    EndpointWallSign::Unresolved
 }
 
 /// Deduplicate two certified roots of the SAME wall ONLY by mathematical uniqueness proof
@@ -3183,26 +3613,40 @@ fn certify_gap_at_probe(
         };
 
         // Wall-centered 3×3 Krawczyk displacement proof when `uv_box[coord]` straddles `wv`
-        // (eliminates `0.5 + tiny` binary64 ULP loss by centering displacement `Δ` at `0.0`).
+        // (eliminates `0.5 + tiny` binary64 ULP loss by centering displacement `Δ` at `0.0`,
+        // falling back to exact-expansion cross-multiplied `W_B X_A - W_A X_B` on cancellation).
         if s == 0 {
             if let Some(y_pos) = o.iter().position(|&idx| idx == coord) {
                 let mut y_wall = y_hat;
                 if let Some(slot) = y_wall.get_mut(y_pos) {
                     *slot = wv;
                 }
-                if let Some((_, k_delta)) = certify_point_slice_3d(
+                let kd_opt = certify_point_slice_3d(
                     sides,
                     axis,
                     probe_t,
                     y_wall,
                     Some((seg.outer_box, seg.t_interval)),
-                ) {
-                    if let Some(&kd) = k_delta.get(y_pos) {
-                        if kd.0 > 0.0 {
-                            s = 1;
-                        } else if kd.1 < 0.0 {
-                            s = -1;
-                        }
+                )
+                .and_then(|(_, kd)| kd.get(y_pos).copied());
+                let resolved_std = kd_opt.filter(|kd| kd.0 > 0.0 || kd.1 < 0.0);
+                let resolved = resolved_std.or_else(|| {
+                    let g_exp = exact_g_ivl_expansion(sides, axis, probe_t, y_wall)?;
+                    certify_point_slice_3d_with_g0(
+                        sides,
+                        axis,
+                        probe_t,
+                        y_wall,
+                        g_exp,
+                        Some((seg.outer_box, seg.t_interval)),
+                    )
+                    .and_then(|(_, kd)| kd.get(y_pos).copied())
+                });
+                if let Some(kd) = resolved {
+                    if kd.0 > 0.0 {
+                        s = 1;
+                    } else if kd.1 < 0.0 {
+                        s = -1;
                     }
                 }
             }
@@ -3560,6 +4004,248 @@ fn subtract_rect_2d(rects: &[Rect2], cut: Rect2) -> Vec<Rect2> {
         }
     }
     out
+}
+
+/// Exact local parameter `(x - p0) / (p1 - p0)` ONLY when representable with zero rounding error
+/// in binary64 (`p0 + q * (p1 - p0) == x` exactly in ℝ). Returns `None` otherwise.
+fn unclamped_local_param_exact(x: f64, p0: f64, p1: f64) -> Option<f64> {
+    if !(x.is_finite() && p0.is_finite() && p1.is_finite() && p1 > p0) {
+        return None;
+    }
+    if x == p0 {
+        return Some(0.0);
+    }
+    if x == p1 {
+        return Some(1.0);
+    }
+    let (num, num_err) = two_sum_exact(x, -p0);
+    let (den, den_err) = two_sum_exact(p1, -p0);
+    if !(num.is_finite() && den > 0.0 && den.is_finite() && num_err == 0.0 && den_err == 0.0) {
+        return None;
+    }
+    let q = num / den;
+    if !q.is_finite() {
+        return None;
+    }
+    let (prod, prod_err) = two_prod_exact(q, den)?;
+    (prod == num && prod_err == 0.0).then_some(q)
+}
+
+/// Multiply two Shewchuk expansions with length and finiteness guards.
+fn expansion_mul(a: &[f64], b: &[f64]) -> Option<Vec<f64>> {
+    let mut acc: Vec<f64> = Vec::new();
+    for &bj in b {
+        if bj == 0.0 {
+            continue;
+        }
+        let term = expansion::scale(a, bj)?;
+        acc = expansion::add(&acc, &term);
+        if acc.len() > 128 || acc.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+    }
+    Some(acc)
+}
+
+/// Convert a Shewchuk non-overlapping expansion into a tight outward-rounded interval,
+/// preserving exact `0.0`, exact singletons, and exact strict nonzero signs (`>= 2^-1074`).
+fn expansion_to_ivl(e: &[f64]) -> Option<Ivl> {
+    if e.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    if expansion::is_zero(e) {
+        return Some((0.0, 0.0));
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = 0.0_f64;
+    let mut initialized = false;
+    for &c in e.iter().rev() {
+        if c == 0.0 {
+            continue;
+        }
+        if initialized {
+            lo = add_dn(lo, c);
+            hi = add_up(hi, c);
+        } else {
+            lo = c;
+            hi = c;
+            initialized = true;
+        }
+    }
+    let s = expansion::sign(e);
+    let tiny = f64::from_bits(1);
+    if s > 0 && lo <= 0.0 {
+        lo = tiny;
+    } else if s < 0 && hi >= 0.0 {
+        hi = -tiny;
+    }
+    (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+}
+
+/// Exact Shewchuk-expansion 1D de Casteljau evaluation at exact `u`.
+fn casteljau_eval_expansion(net: &[Vec<f64>], u: f64) -> Option<Vec<f64>> {
+    let n = net.len();
+    if n == 0 || !u.is_finite() {
+        return None;
+    }
+    if u == 0.0 {
+        return net.first().cloned();
+    }
+    if u == 1.0 {
+        return net.last().cloned();
+    }
+    let omt = expansion::sub(&[1.0], &[u]);
+    if omt.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut work = net.to_vec();
+    for r in 1..n {
+        for i in 0..(n - r) {
+            let a = work.get(i)?;
+            let b = work.get(i + 1)?;
+            let left = expansion_mul(a, &omt)?;
+            let right = expansion::scale(b, u)?;
+            let sum = expansion::add(&left, &right);
+            if sum.len() > 128 || sum.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            if let Some(slot) = work.get_mut(i) {
+                *slot = sum;
+            }
+        }
+    }
+    work.first().cloned()
+}
+
+/// Exact homogeneous 2D Bernstein evaluation `(X_0, X_1, X_2, W)` as Shewchuk expansions
+/// for an exact low-degree piece at exact local parameters `(s, t)`.
+fn eval_piece_hom_expansions(piece: &Piece, s: f64, t: f64) -> Option<[Vec<f64>; 4]> {
+    if !(piece.is_exact_from_patch()
+        && piece.du <= 8
+        && piece.dv <= 8
+        && s.is_finite()
+        && t.is_finite())
+    {
+        return None;
+    }
+    let nu = piece.du + 1;
+    let nv = piece.dv + 1;
+    let mut out: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (c_idx, out_slot) in out.iter_mut().enumerate() {
+        let mut col: Vec<Vec<f64>> = Vec::new();
+        for i in 0..nu {
+            let mut row: Vec<Vec<f64>> = Vec::new();
+            for j in 0..nv {
+                let val = *piece.c.get(i * nv + j)?.get(c_idx)?;
+                if !val.is_finite() {
+                    return None;
+                }
+                row.push(if val == 0.0 { Vec::new() } else { vec![val] });
+            }
+            col.push(casteljau_eval_expansion(&row, t)?);
+        }
+        *out_slot = casteljau_eval_expansion(&col, s)?;
+    }
+    Some(out)
+}
+
+/// Evaluate `side` at exact `(u, v)` into exact homogeneous Shewchuk expansions when `(u, v)`
+/// maps to an exact local parameter on an exact piece (respecting `interior_exact` and wraps).
+fn eval_side_hom_expansions_with_collar(side: &Side, u: f64, v: f64) -> Option<[Vec<f64>; 4]> {
+    if !(u.is_finite() && v.is_finite()) {
+        return None;
+    }
+    let d = side.domain();
+    let uw = if u >= d[0] && u <= d[1] {
+        u
+    } else if let Some(su) = side.can_wrap_axis(0) {
+        let (shifted, err) = if u < d[0] {
+            two_sum_exact(u, su)
+        } else {
+            two_sum_exact(u, -su)
+        };
+        if !(shifted.is_finite() && err == 0.0) {
+            return None;
+        }
+        shifted
+    } else {
+        u
+    };
+    let vw = if v >= d[2] && v <= d[3] {
+        v
+    } else if let Some(sv) = side.can_wrap_axis(1) {
+        let (shifted, err) = if v < d[2] {
+            two_sum_exact(v, sv)
+        } else {
+            two_sum_exact(v, -sv)
+        };
+        if !(shifted.is_finite() && err == 0.0) {
+            return None;
+        }
+        shifted
+    } else {
+        v
+    };
+    let mut covering_count = 0usize;
+    let mut chosen: Option<&Piece> = None;
+    for pb in side.pieces() {
+        let (eu0, eu1, ev0, ev1) = piece_extended_rect(side, pb);
+        if uw >= eu0 && uw <= eu1 && vw >= ev0 && vw <= ev1 {
+            covering_count += 1;
+            if chosen.is_none() {
+                chosen = Some(pb);
+            }
+        }
+    }
+    if covering_count > 1 && !side.interior_exact() {
+        return None;
+    }
+    let pb = chosen?;
+    let s_ex = unclamped_local_param_exact(uw, pb.u0, pb.u1)?;
+    let t_ex = unclamped_local_param_exact(vw, pb.v0, pb.v1)?;
+    eval_piece_hom_expansions(pb, s_ex, t_ex)
+}
+
+/// Outward enclosure of `G(y; t) = P_A - P_B = (W_B X_A - W_A X_B) / (W_A W_B)` evaluated in
+/// exact Shewchuk expansion arithmetic so arbitrary rational weights and sub-ULP cancellations
+/// (e.g. `[-1/2, -2*2^-60, +1/2]` at `t = 1/2`) never suffer intermediate `f64` rounding loss.
+fn exact_g_ivl_expansion(
+    sides: &[Side; 2],
+    axis: SweepAxis,
+    t: f64,
+    y: [f64; 3],
+) -> Option<Bounds3> {
+    let uv = pack_uv(axis, t, y);
+    let ha = eval_side_hom_expansions_with_collar(&sides[0], uv[0], uv[1])?;
+    let hb = eval_side_hom_expansions_with_collar(&sides[1], uv[2], uv[3])?;
+    let wa_ivl = expansion_to_ivl(&ha[3])?;
+    let wb_ivl = expansion_to_ivl(&hb[3])?;
+    if !(expansion::sign(&ha[3]) > 0
+        && wa_ivl.0 > 0.0
+        && expansion::sign(&hb[3]) > 0
+        && wb_ivl.0 > 0.0)
+    {
+        return None;
+    }
+    let denom = ivl_mul(wa_ivl, wb_ivl);
+    if !(denom.0 > 0.0 && denom.1.is_finite()) {
+        return None;
+    }
+    let mut out = [(0.0, 0.0); 3];
+    for ((slot, xak), xbk) in out.iter_mut().zip(ha.iter().take(3)).zip(hb.iter().take(3)) {
+        let lhs = expansion_mul(&hb[3], xak)?;
+        let rhs = expansion_mul(&ha[3], xbk)?;
+        let diff = expansion::sub(&lhs, &rhs);
+        if diff.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        *slot = if expansion::is_zero(&diff) {
+            (0.0, 0.0)
+        } else {
+            ivl_div(expansion_to_ivl(&diff)?, denom)?
+        };
+    }
+    out.iter().all(|&iv| ivl_valid(iv)).then_some(out)
 }
 
 fn unclamped_local_param_ivl(x: f64, p0: f64, p1: f64) -> Option<Ivl> {
@@ -5126,29 +5812,34 @@ mod tests {
         ));
     }
 
-    /// Endpoint micro-arc guard: with exact homogeneous weight `w = 3`, `P_B(u, v)` has
-    /// `y(0) = (1.5 - 2^-52) / 3 = 0.5 - 2^-52 / 3 < 0.5` (strictly `ExactInside` at `t = 0`),
-    /// exiting `v_A = 0.5` at `t* = 2^-52 / 3 ≈ 7.4e-17 > 0`, and `Outside` for all `t > t*`.
-    /// Either the clipper must explicitly retain that micro-arc or refuse fail-closed — it MUST
-    /// NEVER silently report zero runs!
+    /// Endpoint micro-arc guard: with exact homogeneous weight `w = 3` and bit-exact binary64
+    /// control poles (`1.5 - eps` at `u = 0` and `1.875 - eps` at `u = 0.125`, both in `[1, 2)`
+    /// where `ulp = f64::EPSILON`), `P_B(u, v) = (u, 0.5 - eps/3 + u, v - 0.5)` is strictly
+    /// `ExactInside` at `t = 0`, exits `v_A = 0.5` at exact `t* = 2^-52 / 3 ≈ 7.401e-17 > 0`,
+    /// and is `Outside` for all `t > t*`. Either the clipper must explicitly retain that micro-arc
+    /// or refuse fail-closed — it MUST NEVER silently report zero runs!
     #[test]
     fn endpoint_exiting_micro_arc_never_silently_drops_the_micro_arc() {
         let k_a = vec![0.0, 0.0, 1.0, 1.0];
-        let ku_b = vec![-1.0, -1.0, 1.0, 1.0];
+        let ku_b = vec![0.0, 0.0, 0.125, 0.125];
         let a_h: Vec<H> = vec![
             [0.0, 0.0, 0.0, 1.0],
             [0.0, 1.0, 0.0, 1.0],
             [1.0, 0.0, 0.0, 1.0],
             [1.0, 1.0, 0.0, 1.0],
         ];
-        // P_B(u, v) = (u, (1.5 - eps)/3 + u, v - 0.5) on u ∈ [-1, 1], weight = 3:
-        // at u = -1: 3*y = -1.5 - eps; at u = 1: 3*y = 4.5 - eps => at u = 0: 3*y = 1.5 - eps.
+        // P_B(u, v) = (u, (1.5 - eps)/3 + u, v - 0.5) on u ∈ [0, 0.125], weight = 3:
+        // at u = 0: 3*y = 1.5 - eps (exact); at u = 0.125: 3*y = 1.875 - eps (exact).
         let eps = f64::EPSILON;
+        let (y0, e0) = two_sum_exact(1.5, -eps);
+        let (y1, e1) = two_sum_exact(1.875, -eps);
+        assert_eq!(e0, 0.0, "1.5 - eps must be bit-exact in binary64");
+        assert_eq!(e1, 0.0, "1.875 - eps must be bit-exact in binary64");
         let b_h: Vec<H> = vec![
-            [-3.0, -1.5 - eps, -1.5, 3.0],
-            [-3.0, -1.5 - eps, 1.5, 3.0],
-            [3.0, 4.5 - eps, -1.5, 3.0],
-            [3.0, 4.5 - eps, 1.5, 3.0],
+            [0.0, y0, -1.5, 3.0],
+            [0.0, y0, 1.5, 3.0],
+            [0.375, y1, -1.5, 3.0],
+            [0.375, y1, 1.5, 3.0],
         ];
         let sides = [
             Side::from_homogeneous(1, 1, 2, 2, &a_h, &k_a, &k_a, 0).unwrap(),
@@ -5156,11 +5847,11 @@ mod tests {
         ];
         let trims = [
             TrimRect::new(0.0, 1.0, 0.0, 0.5),
-            TrimRect::new(-1.0, 1.0, 0.0, 1.0),
+            TrimRect::new(0.0, 0.125, 0.0, 1.0),
         ];
         let seed = BranchSeed {
             axis: SweepAxis::SurfaceAU,
-            span: [0.0, 0.25],
+            span: [0.0, 0.125],
             start_uv: [0.0, 0.5, 0.0, 0.5],
             start_anchor: None,
             nominal_hints: Vec::new(),
@@ -5170,7 +5861,7 @@ mod tests {
                 assert_eq!(
                     cert.runs.len(),
                     1,
-                    "must not drop the 7.4e-17 endpoint micro-arc"
+                    "must not drop the 2^-52/3 ≈ 7.401e-17 endpoint micro-arc"
                 );
                 assert_eq!(cert.runs[0].kind, GapLabel::ExactInside);
             }
@@ -5281,6 +5972,212 @@ mod tests {
             clip_curved_branch(&sides, &trims, &seed),
             Err(ClipRefusal::TubeContinuationFailed { .. }
                 | ClipRefusal::BranchContinuityUnproved { .. })
+        ));
+    }
+
+    /// Helper building Doot's adversarial endpoint pair:
+    /// `A(t, v) = (t, v, 0)` on `[0, 1] × [-1, 1]` and `B(s, w) = (s, g(s), w)` on `[0, 1] × [-1, 1]`,
+    /// where `g` has exact quadratic Bernstein coefficients `[-0.5, b1, +0.5]` (`g(0.5) = b1 / 2`).
+    fn endpoint_adversarial_sides(b1: f64, b_y_err: Option<f64>) -> [Side; 2] {
+        let ku_a = vec![0.0, 0.0, 1.0, 1.0];
+        let kv = vec![-1.0, -1.0, 1.0, 1.0];
+        let ku_b = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let a_h: Vec<H> = vec![
+            [0.0, -1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 1.0],
+        ];
+        // Degree-2 in s: x = s has quadratic Bernstein [0, 0.5, 1]; y = g(s) has [-0.5, b1, +0.5].
+        let b_h: Vec<H> = [(0.0, -0.5), (0.5, b1), (1.0, 0.5)]
+            .into_iter()
+            .flat_map(|(x, y)| [[x, y, -1.0, 1.0], [x, y, 1.0, 1.0]])
+            .collect();
+        let side_a = Side::from_homogeneous(1, 1, 2, 2, &a_h, &ku_a, &kv, 0).unwrap();
+        let errs = b_y_err.map(|e| vec![[0.0, e, 0.0, 0.0]; b_h.len()]);
+        let side_b =
+            Side::from_homogeneous_with_err(2, 1, 3, 2, &b_h, errs.as_deref(), &ku_b, &kv, 1)
+                .unwrap();
+        [side_a, side_b]
+    }
+
+    /// Doot's adversarial endpoint fixture: `g` has quadratic Bernstein `[-1/2, -2*d, +1/2]`
+    /// with `d = 2^-60`, so `g(1/2) = -d < 0` and `g` is strictly increasing with sole root
+    /// `s* ≈ 1/2 + 2^-60` strictly OUTSIDE requested sweep `[0, 1/2]`. Must NEVER claim an
+    /// in-span exit: certifies one unbroken `ExactInside` run to `[0.5, 0.5]` with ZERO
+    /// `SurfaceAVMax` crossings. Also verifies the symmetric start-endpoint mirror (`[1/2, 1]`,
+    /// `v >= 0`, `b1 = +2*d`).
+    #[test]
+    fn adversarial_endpoint_just_outside_never_claims_in_span_exit() {
+        let d = det::powi(2.0, -60);
+        // Right-endpoint case: `g(0.5) = -2^-60 < 0`, root strictly above 0.5.
+        let sides = endpoint_adversarial_sides(-2.0 * d, None);
+        let trims = [
+            TrimRect::new(0.0, 1.0, -1.0, 0.0),
+            TrimRect::new(0.0, 1.0, -1.0, 1.0),
+        ];
+        let seed = BranchSeed {
+            axis: SweepAxis::SurfaceAU,
+            span: [0.0, 0.5],
+            start_uv: [0.0, -0.5, 0.0, 0.0],
+            start_anchor: None,
+            nominal_hints: Vec::new(),
+        };
+        let cert = clip_curved_branch(&sides, &trims, &seed).unwrap();
+        assert!(
+            !cert.events.iter().any(|e| e.wall == TrimWall::SurfaceAVMax),
+            "false in-span exit claimed for root outside [0, 0.5]: {:?}",
+            cert.events
+        );
+        assert_eq!(cert.gaps.len(), 1);
+        assert_eq!(cert.gaps[0].label, GapLabel::ExactInside);
+        assert_eq!(cert.runs.len(), 1);
+        assert_eq!(cert.runs[0].kind, GapLabel::ExactInside);
+        assert_eq!(cert.runs[0].end_t_bracket, [0.5, 0.5]);
+
+        // Symmetric left-endpoint mirror: `g(0.5) = +2^-60 > 0`, root strictly below 0.5,
+        // `A` keeps `v >= 0`, sweep `[0.5, 1.0]`. Must emit zero `SurfaceAVMin` crossings.
+        let sides_l = endpoint_adversarial_sides(2.0 * d, None);
+        let trims_l = [
+            TrimRect::new(0.0, 1.0, 0.0, 1.0),
+            TrimRect::new(0.0, 1.0, -1.0, 1.0),
+        ];
+        let seed_l = BranchSeed {
+            axis: SweepAxis::SurfaceAU,
+            span: [0.5, 1.0],
+            start_uv: [0.5, 0.0, 0.5, 0.0],
+            start_anchor: None,
+            nominal_hints: Vec::new(),
+        };
+        let cert_l = clip_curved_branch(&sides_l, &trims_l, &seed_l).unwrap();
+        assert!(
+            !cert_l
+                .events
+                .iter()
+                .any(|e| e.wall == TrimWall::SurfaceAVMin),
+            "false in-span entry claimed for root below [0.5, 1.0]: {:?}",
+            cert_l.events
+        );
+        assert_eq!(cert_l.gaps.len(), 1);
+        assert_eq!(cert_l.gaps[0].label, GapLabel::ExactInside);
+        assert_eq!(cert_l.runs.len(), 1);
+        assert_eq!(cert_l.runs[0].start_t_bracket, [0.5, 0.5]);
+    }
+
+    /// Symmetric just-inside control: `g` has quadratic Bernstein `[-1/2, +2*d, +1/2]`
+    /// (`d = 2^-60`), so `g(1/2) = +d > 0` and the sole root `s* ≈ 1/2 - 2^-60` lies strictly
+    /// INSIDE `[0, 1/2)`:
+    /// - When `A` keeps `v <= 0` (exiting at `s*`), independently proves the in-span exit event
+    ///   and retains one `ExactInside` run ending at `t_bracket` (`[t_lo, 0.5]`, `t_lo < 0.5`).
+    /// - When `A` keeps `v >= 0` (entering at `s*`, leaving a `2^-60` kept micro-arc in `(s*, 0.5]`),
+    ///   refuses fail-closed rather than dropping the micro-arc.
+    #[test]
+    fn endpoint_just_inside_control_proves_in_span_exit_and_guards_entry_micro_arc() {
+        let d = det::powi(2.0, -60);
+        let sides = endpoint_adversarial_sides(2.0 * d, None);
+        let seed = BranchSeed {
+            axis: SweepAxis::SurfaceAU,
+            span: [0.0, 0.5],
+            start_uv: [0.0, -0.5, 0.0, 0.0],
+            start_anchor: None,
+            nominal_hints: Vec::new(),
+        };
+
+        // 1. Exiting `v <= 0` just inside `[0, 0.5)`: proves real in-span exit crossing!
+        let trims_exit = [
+            TrimRect::new(0.0, 1.0, -1.0, 0.0),
+            TrimRect::new(0.0, 1.0, -1.0, 1.0),
+        ];
+        let cert = clip_curved_branch(&sides, &trims_exit, &seed).unwrap();
+        let v_events: Vec<&CertifiedTrimEvent> = cert
+            .events
+            .iter()
+            .filter(|e| e.wall == TrimWall::SurfaceAVMax)
+            .collect();
+        assert_eq!(
+            v_events.len(),
+            1,
+            "expected 1 proved in-span exit: {v_events:?}"
+        );
+        assert_eq!(v_events[0].crossing_sign, 1);
+        assert!(v_events[0].t_bracket[0] < 0.5 && v_events[0].t_bracket[1] == 0.5);
+        assert_eq!(cert.runs.len(), 1);
+        assert_eq!(cert.runs[0].kind, GapLabel::ExactInside);
+        assert_eq!(cert.runs[0].end_t_bracket, v_events[0].t_bracket);
+
+        // 2. Entering `v >= 0` just inside `[0, 0.5)`: must refuse (or retain), never drop micro-arc!
+        let trims_enter = [
+            TrimRect::new(0.0, 1.0, 0.0, 1.0),
+            TrimRect::new(0.0, 1.0, -1.0, 1.0),
+        ];
+        match clip_curved_branch(&sides, &trims_enter, &seed) {
+            Err(ClipRefusal::OverlappingOrClusteredEvents { .. }) => {}
+            Ok(c) => assert_eq!(c.runs.len(), 1, "must never drop the (s*, 0.5] micro-arc"),
+            Err(other) => panic!("unexpected refusal: {other:?}"),
+        }
+    }
+
+    /// True exact endpoint root control: `g` has quadratic Bernstein `[-1/2, 0, +1/2]`
+    /// (`g(s) = s - 0.5`), so `g(0.5) = 0` EXACTLY at `span[1] = 0.5`. Independently proves
+    /// `t* == 0.5` via exact expansion `G == 0` in the uniqueness box and emits exact point
+    /// bracket `[0.5, 0.5]` with one kept run `[0, 0.5]`.
+    #[test]
+    fn endpoint_exact_root_control_proves_point_event_at_span_end() {
+        let sides = endpoint_adversarial_sides(0.0, None);
+        let trims = [
+            TrimRect::new(0.0, 1.0, -1.0, 0.0),
+            TrimRect::new(0.0, 1.0, -1.0, 1.0),
+        ];
+        let seed = BranchSeed {
+            axis: SweepAxis::SurfaceAU,
+            span: [0.0, 0.5],
+            start_uv: [0.0, -0.5, 0.0, 0.0],
+            start_anchor: None,
+            nominal_hints: Vec::new(),
+        };
+        let cert = clip_curved_branch(&sides, &trims, &seed).unwrap();
+        let v_events: Vec<&CertifiedTrimEvent> = cert
+            .events
+            .iter()
+            .filter(|e| e.wall == TrimWall::SurfaceAVMax)
+            .collect();
+        assert_eq!(
+            v_events.len(),
+            1,
+            "expected 1 exact endpoint event: {v_events:?}"
+        );
+        assert_eq!(v_events[0].t_bracket, [0.5, 0.5]);
+        assert_eq!(v_events[0].crossing_sign, 1);
+        assert_eq!(cert.gaps.len(), 1);
+        assert_eq!(cert.gaps[0].label, GapLabel::ExactInside);
+        assert_eq!(cert.runs.len(), 1);
+        assert_eq!(cert.runs[0].end_t_bracket, [0.5, 0.5]);
+    }
+
+    /// Unresolvable straddling endpoint root: same `b1 = -2*d` (`d = 2^-60`) with `hom_err[1] = 2^-50`
+    /// on surface B so the sign at `t = 0.5` is genuinely unknown; MUST fail closed with
+    /// `UnresolvedTrimEvent` rather than silently clamping or omitting the straddling root.
+    #[test]
+    fn unresolvable_endpoint_straddling_root_refuses_fail_closed() {
+        let d = det::powi(2.0, -60);
+        let sides = endpoint_adversarial_sides(-2.0 * d, Some(det::powi(2.0, -50)));
+        let trims = [
+            TrimRect::new(0.0, 1.0, -1.0, 0.0),
+            TrimRect::new(0.0, 1.0, -1.0, 1.0),
+        ];
+        let seed = BranchSeed {
+            axis: SweepAxis::SurfaceAU,
+            span: [0.0, 0.5],
+            start_uv: [0.0, -0.5, 0.0, 0.0],
+            start_anchor: None,
+            nominal_hints: Vec::new(),
+        };
+        assert!(matches!(
+            clip_curved_branch(&sides, &trims, &seed),
+            Err(ClipRefusal::UnresolvedTrimEvent {
+                wall: TrimWall::SurfaceAVMax,
+                ..
+            })
         ));
     }
 }
