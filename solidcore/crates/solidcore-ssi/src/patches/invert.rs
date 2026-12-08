@@ -993,6 +993,7 @@ impl Side {
     #[allow(clippy::too_many_arguments)]
     fn certify_same_branch_for_hull(
         &self,
+        piece_idx: usize,
 
         (s, t): (f64, f64),
         (u, v): (f64, f64),

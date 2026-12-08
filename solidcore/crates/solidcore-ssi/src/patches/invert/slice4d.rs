@@ -1,8 +1,8 @@
 //! Four-parameter intersection and slice existence witness.
 
 use super::{
-    add_ivl_inv, add_up, dot, dot_ivl_inv, max_abs_ivl_inv, mul_dn, mul_up, neg_bounds3, norm,
-    scale_ivl_inv, sub, sub_dn, sub_ivl_inv, two_sum_inv, Bounds3, Side, V3,
+    add_ivl_inv, add_up, dot, dot_ivl_inv, max_abs_ivl_inv, mul_dn, mul_ivl_inv, mul_up,
+    neg_bounds3, norm, scale_ivl_inv, sub, sub_dn, sub_ivl_inv, two_sum_inv, Bounds3, Side, V3,
 };
 use solidcore::geom::krawczyk::contraction_matrix;
 

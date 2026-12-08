@@ -1,6 +1,6 @@
 //! Boundary carriers with geometric and source-net provenance.
 
-use super::{cross, dot, exact_prod_eq, norm, sub, Piece, Side, Surf, H, V3};
+use super::{dot, exact_prod_eq, norm, scale, Piece, Side, Surf, H, V3};
 
 /// A finite rational Bézier boundary curve and its extraction enclosures.
 #[derive(Clone, Debug)]
