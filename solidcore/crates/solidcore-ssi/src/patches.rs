@@ -35,7 +35,7 @@ pub mod ellipse_events;
 pub mod field;
 pub mod geom3;
 pub mod intersect;
-mod invert;
+pub mod invert;
 pub mod patch;
 pub mod piece;
 mod quadric;
