@@ -291,28 +291,27 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
             return Err("studio exceeds 16 lights or has invalid environment radiance".into());
         }
         for light in &studio.lights {
-            if let Light::Punctual { position, strength, reference_sq, minimum_sq, axis, cone } = *light {
-                if !bounded(position)
-                    || !nonnegative(strength)
-                    || !reference_sq.is_finite()
-                    || !minimum_sq.is_finite()
-                    || minimum_sq <= 0.0
-                    || reference_sq < minimum_sq
-                    || !bounded(axis)
-                    || cone.is_some_and(|[out, inner]| !out.is_finite() || !inner.is_finite() || inner <= out)
-                {
-                    return Err("invalid or unrepresentable punctual emitter".into());
+            match *light {
+                Light::Punctual { position, strength, reference_sq, minimum_sq, axis, cone } => {
+                    if !bounded(position)
+                        || !nonnegative(strength)
+                        || !reference_sq.is_finite()
+                        || !minimum_sq.is_finite()
+                        || minimum_sq <= 0.0
+                        || reference_sq < minimum_sq
+                        || !bounded(axis)
+                        || cone.is_some_and(|[out, inner]| !out.is_finite() || !inner.is_finite() || inner <= out)
+                    {
+                        return Err("invalid or unrepresentable punctual emitter".into());
+                    }
+                    // Fourth component zero marks a point; it cannot be hit by
+                    // camera/BSDF continuations or enter area-light MIS.
+                    vec4(&mut data, position, 0.0);
+                    vec4(&mut data, strength, 0.0);
+                    vec4(&mut data, axis, minimum_sq);
+                    let [out, inner] = cone.unwrap_or([0.0, 1.0]);
+                    vec4(&mut data, [reference_sq, out, inner], f32::from(u8::from(cone.is_some())));
                 }
-                // Fourth component zero marks a point; it cannot be hit by
-                // camera/BSDF continuations or enter area-light MIS.
-                vec4(&mut data, position, 0.0);
-                vec4(&mut data, strength, 0.0);
-                vec4(&mut data, axis, minimum_sq);
-                let [out, inner] = cone.unwrap_or([0.0, 1.0]);
-                vec4(&mut data, [reference_sq, out, inner], f32::from(u8::from(cone.is_some())));
-                continue;
-            }
-            let (pos, rgb, u, v, area) = match *light {
                 Light::Rectangle { position, half_u, half_v, radiance } => {
                     let n = cross(half_u, half_v);
                     let area = 4.0 * dot(n, n).sqrt();
@@ -323,17 +322,15 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
                     {
                         return Err("rectangle needs finite perpendicular axes and nonzero area".into());
                     }
-                    (position, radiance, half_u, half_v, area)
+                    if !bounded(position) || !nonnegative(radiance) {
+                        return Err("invalid light position, intensity or radiance".into());
+                    }
+                    vec4(&mut data, position, area);
+                    vec4(&mut data, radiance, f32::from(u8::from(studio.glossy_direct_mis)));
+                    vec4(&mut data, half_u, 0.0);
+                    vec4(&mut data, half_v, 0.0);
                 }
-                Light::Punctual { .. } => unreachable!("already packed punctual emitter"),
-            };
-            if !bounded(pos) || !nonnegative(rgb) {
-                return Err("invalid light position, intensity or radiance".into());
             }
-            vec4(&mut data, pos, area);
-            vec4(&mut data, rgb, f32::from(u8::from(studio.glossy_direct_mis)));
-            vec4(&mut data, u, 0.0);
-            vec4(&mut data, v, 0.0);
         }
     }
     data.resize(64 * LIGHT_CAP, 0);
@@ -506,17 +503,19 @@ impl Device {
         let mut result = Vec::new();
         result.try_reserve_exact(rays.len())?;
         for p in mapped.as_chunks::<32>().0 {
-            let word = |i: usize| u32::from_le_bytes(p[i * 4..(i + 1) * 4].try_into().unwrap());
-            let point = [0, 1, 2].map(|i| f32::from_bits(word(i)));
-            let ordinal = word(5);
-            if word(6) != 0 || ordinal == 0 || point.into_iter().any(|v| !v.is_finite()) {
+            let ([x, y, z, _, occurrence, ordinal, flags, bond], []) = p.as_chunks::<4>() else {
+                return Err("malformed bonded hit receipt".into());
+            };
+            let point = [x, y, z].map(|w| f32::from_le_bytes(*w));
+            let ordinal = u32::from_le_bytes(*ordinal);
+            if u32::from_le_bytes(*flags) != 0 || ordinal == 0 || point.into_iter().any(|v| !v.is_finite()) {
                 return Err("unqualified native traversal in bonded hit receipt".into());
             }
             result.push(BondDiagnosticHit {
-                occurrence: word(4),
+                occurrence: u32::from_le_bytes(*occurrence),
                 ordinal: (ordinal - 1) as usize,
                 point,
-                bond_ordinal: word(7).checked_sub(1).map(|i| i as usize),
+                bond_ordinal: u32::from_le_bytes(*bond).checked_sub(1).map(|i| i as usize),
             });
         }
         Ok(result)

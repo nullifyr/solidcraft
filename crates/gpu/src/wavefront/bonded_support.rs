@@ -124,8 +124,12 @@ fn bounds(mesh: &[Face]) -> (Pt, Pt) {
     (lo, hi)
 }
 fn hull(mut ids: Vec<P2>) -> Result<[P2; 4]> {
-    // All coordinates finite, signed zero is one geometric coordinate.
-    ids.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap().then(a[1].partial_cmp(&b[1]).unwrap()));
+    // The certificate domain is finite. Keep both signs of zero in the
+    // same sort class, so geometrically equal points are adjacent for dedup.
+    let cmp = |a: f64, b: f64| {
+        if a == b { std::cmp::Ordering::Equal } else { a.total_cmp(&b) }
+    };
+    ids.sort_by(|a, b| cmp(a[0], b[0]).then_with(|| cmp(a[1], b[1])));
     ids.dedup();
     if ids.len() != 4 {
         return Err(invalid("Bond carrier requires four distinct projected corners"));
@@ -173,11 +177,13 @@ fn certify_prism(carrier: &[Face], axis: usize, min: f64, max: f64) -> Result<[P
         let Some((facet, corners)) = facets.iter().enumerate().find(|(_, f)| ids.iter().all(|i| f.contains(i))) else {
             return Err(bad());
         };
-        let [a, b, c] = ids.map(|id| corners.iter().position(|i| *i == id).unwrap());
+        let [Some(a), Some(b), Some(c)] = ids.map(|id| corners.iter().position(|i| *i == id)) else {
+            return Err(bad());
+        };
         if a == b || b == c || c == a || (b + 4 - a) % 4 + (c + 4 - b) % 4 + (a + 4 - c) % 4 != 4 {
             return Err(bad());
         }
-        let missing = (0..4).find(|j| *j != a && *j != b && *j != c).unwrap();
+        let missing = (0..4).find(|j| *j != a && *j != b && *j != c).ok_or_else(bad)?;
         let bit = 1 << missing;
         if masks[facet] & bit != 0 {
             return Err(bad());
@@ -240,4 +246,16 @@ pub fn certify_bonded_support(glass: &[Face], carrier: &[Face], cancel: &CancelT
         return Err(invalid("There is no certified positive-area common patch"));
     }
     Ok(BondedSupport { axis, plane, high: glass_high, footprint, glass_faces })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hull;
+
+    #[test]
+    fn hull_sorts_signed_zeros_as_the_same_coordinate() -> Result<(), solidcraft_render::job::JobError> {
+        let points = vec![[0.0, 0.0], [-0.0, 1.0], [1.0, 0.0], [1.0, 1.0], [-0.0, 0.0], [0.0, 1.0]];
+        assert_eq!(hull(points)?, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        Ok(())
+    }
 }

@@ -262,7 +262,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         body.faces.clear();
         let report = analytic_samples(&body, &req, seed, n, absorption)?;
         fs::write(out.join(format!("{slug}-oracle.json")), serde_json::to_vec(&report)?)?;
-        for (arm, e) in [("refract", absorption)] {
+        {
+            let (arm, e) = ("refract", absorption);
             body.transmission = Some(Transmission::new(Vec3::new(e[0], e[1], e[2]), None)?);
             serial += 1;
             capture(&host, serial, ProductScene { bounds, meshes: vec![body.clone()] }, &req, options, out, &format!("{slug}-{arm}"))?;
