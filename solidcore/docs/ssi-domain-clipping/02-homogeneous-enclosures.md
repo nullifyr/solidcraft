@@ -32,3 +32,20 @@ An equality proof must not use those rounded numerators alone. The
 coefficient interval preserves the discrepancy as uncertainty. Local
 regressions also cover derivatives lost by dehomogenizing before differencing
 and subnormal de Casteljau terms.
+
+## Avoid the doomed first subdivision pass
+
+For just one finite bicubic Bézier span with nominal unit weights on each
+body, after existing discovery finds no implicit field or other result, the short
+nonlocal subdivision has two early refusal exits: budget and resolution.
+It defers all leaf traces until the subdivision stack is empty. A single
+reachable unresolved resolution stop proves that subdivision cannot return
+a result: depth-first traversal either reaches it or refuses earlier.
+
+The probe follows the same authoritative subdivisions and predicates. A
+bounded numerical search ranks children only; neither its residual nor its
+failure proves incidence or allows a new geometric result. If it finds a
+witness, enter the same ordered algebraic fit retry as an ordinary refusal.
+If no form is found, replay the original pass to recover its exact point and
+budget diagnostic. A miss, unsupported pair, or existing discovery result
+takes the original route. This does not activate the new clipping path.
