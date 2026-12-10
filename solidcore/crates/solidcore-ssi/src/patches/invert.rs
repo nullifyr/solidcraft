@@ -7,6 +7,7 @@
 pub(crate) use solidcore::geom::expansion::two_product as two_prod_exact;
 use solidcore::geom::expansion::two_sum as two_sum_inv;
 use solidcore::geom::krawczyk::contraction_matrix;
+#[cfg(test)]
 use solidcore::math::det;
 
 use crate::patches::geom3::V3 as Exact3;
@@ -15,7 +16,7 @@ use crate::patches::surface3::{NurbsSurf, Surf};
 use crate::patches::patch::Patch;
 use crate::patches::piece::{
     add_dn, add_up, box_of, boxes_apart, cross, div_dn, div_up, dot, mul_dn, mul_up, next_up_1ulp,
-    norm, scale, slab_apart, sub, sub_dn, sub_up, Bounds3, HIvl, Piece, H, V3,
+    norm, scale, sub, sub_dn, sub_up, Bounds3, HIvl, Piece, H, V3,
 };
 use crate::patches::small::{solve_regularized, System};
 use crate::patches::Error;
@@ -984,7 +985,8 @@ impl Side {
     /// 1. Constructs a convex unwrapped domain neighborhood `U_dom = [u ± h_u] × [v ± h_v]`
     ///    containing `[s ± rad_s] × [t ± rad_t]` on which `Q^T P` contracts with `ρ(M) < 0.95`
     ///    (across exact interior knots when `self.interior_exact`, and across closed periodic
-    ///    seams when `seam_jump <= 1e-12 * self.size`). When a non-zero periodic seam jump is
+    ///    seams only on inactive axes when `seam_jump <= 1e-12 * self.size`.
+    ///    When a non-zero periodic seam jump is
     ///    crossed, propagates its exact 2×2 M-matrix FTC displacement bound per axis.
     /// 2. Proves every sub-box of every piece in `self.pieces` outside `U_dom` is either
     ///    strictly disjoint from `conv(pts) ⊕ B_∞(0, pad)` (via AABB + orthonormal frame
@@ -1020,10 +1022,18 @@ impl Side {
         let rad_u_dom = mul_up(rad_s, du);
         let rad_v_dom = mul_up(rad_t, dv);
         let can_cross_interior = self.interior_exact;
-        let can_cross_u_seam =
-            self.interior_exact && self.closed[0] && self.u_seam_jump <= 1e-12 * self.size;
-        let can_cross_v_seam =
-            self.interior_exact && self.closed[1] && self.v_seam_jump <= 1e-12 * self.size;
+        // An active trim measures literal parameters across its interval;
+        // do not cover the opposite principal-domain endpoint by a wrapped image.
+        let can_cross_u_seam = !active_u
+            && self.interior_exact
+            && self.closed[0]
+            && self.u_seam_jump <= 1e-12 * self.size;
+        // An active trim measures literal parameters across its interval;
+        // do not cover the opposite principal-domain endpoint by a wrapped image.
+        let can_cross_v_seam = !active_v
+            && self.interior_exact
+            && self.closed[1]
+            && self.v_seam_jump <= 1e-12 * self.size;
         let u_shifts: &[f64] = if can_cross_u_seam {
             &[0.0, -su, su]
         } else {
@@ -1220,22 +1230,7 @@ impl Side {
             if crossed_v { self.v_seam_jump } else { 0.0 },
         );
         let (du_jump, dv_jump) = if seam_jump_used > 0.0 {
-            let q_defect = add_up(
-                (dot(q1, q1) - 1.0)
-                    .abs()
-                    .max((dot(q2, q2) - 1.0).abs())
-                    .max(dot(q1, q2).abs()),
-                16.0 * f64::EPSILON,
-            );
-            let q_op = next_up_1ulp(add_up(1.0, q_defect).sqrt());
-            let c0 = mul_up(
-                next_up_1ulp(det::hypot(c_inv_norm[0][0], c_inv_norm[0][1])),
-                q_op,
-            );
-            let c1 = mul_up(
-                next_up_1ulp(det::hypot(c_inv_norm[1][0], c_inv_norm[1][1])),
-                q_op,
-            );
+            let [c0, c1] = c_inv_norm.map(|row| seam_projected_row_bound(row, q1, q2));
             let a00 = sub_dn(1.0, m_max[0][0]);
             let a11 = sub_dn(1.0, m_max[1][1]);
             let det_m = sub_dn(mul_dn(a00, a11), mul_up(m_max[0][1], m_max[1][0]));
@@ -1358,14 +1353,15 @@ impl Side {
                     pos_scale,
                 );
                 let he = sub_p.hom_cartesian_err()?;
+                let r_linf = add_up(add_up(pad, hull_pad), he);
                 let r_box = add_up(add_up(r_excl, mul_up(2.0, hull_pad)), he);
                 if !r_box.is_finite() {
                     return None;
                 }
                 if boxes_apart(sub_p.bounds(), &pts_box, r_box)
-                    || slab_apart(sub_p.points(), pts, q1, r_box)
-                    || slab_apart(sub_p.points(), pts, q2, r_box)
-                    || slab_apart(sub_p.points(), pts, n, r_box)
+                    || slab_apart_ivl(&sub_p, pts, q1, r_linf, r_box)
+                    || slab_apart_ivl(&sub_p, pts, q2, r_linf, r_box)
+                    || slab_apart_ivl(&sub_p, pts, n, r_linf, r_box)
                 {
                     continue;
                 }
@@ -1509,6 +1505,7 @@ impl Side {
                 let Some(he) = sub_p.hom_cartesian_err() else {
                     return false;
                 };
+                let r_linf = add_up(add_up(pad, hull_pad), he);
                 let r_box = add_up(add_up(r_excl, mul_up(2.0, hull_pad)), he);
                 if !r_box.is_finite() {
                     return false;
@@ -1524,7 +1521,7 @@ impl Side {
                 }
                 if sep_len > f64::MIN_POSITIVE && sep_len.is_finite() {
                     let sep_u = scale(sep, 1.0 / sep_len);
-                    if slab_apart(sub_p.points(), pts, sep_u, r_box) {
+                    if slab_apart_ivl(&sub_p, pts, sep_u, r_linf, r_box) {
                         continue;
                     }
                 }
@@ -1532,7 +1529,7 @@ impl Side {
                 let n_len = norm(n_raw);
                 if n_len > f64::MIN_POSITIVE && n_len.is_finite() {
                     let n_u = scale(n_raw, 1.0 / n_len);
-                    if slab_apart(sub_p.points(), pts, n_u, r_box) {
+                    if slab_apart_ivl(&sub_p, pts, n_u, r_linf, r_box) {
                         continue;
                     }
                     // Tangent-plane dual axes separate curved/sheared boundary overhangs
@@ -1542,12 +1539,13 @@ impl Side {
                         let q1_u = scale(mid.ds, 1.0 / ds_len);
                         let q2_raw = cross(n_u, q1_u);
                         let q2_len = norm(q2_raw);
-                        if slab_apart(sub_p.points(), pts, q1_u, r_box)
+                        if slab_apart_ivl(&sub_p, pts, q1_u, r_linf, r_box)
                             || (q2_len > 0.5
-                                && slab_apart(
-                                    sub_p.points(),
+                                && slab_apart_ivl(
+                                    &sub_p,
                                     pts,
                                     scale(q2_raw, 1.0 / q2_len),
+                                    r_linf,
                                     r_box,
                                 ))
                         {
@@ -2073,7 +2071,7 @@ fn subtract_rect(
 /// Necessary Bernstein box/normal separation check on local Krawczyk box `B`:
 /// returns `true` ONLY when `P(B)` is proved strictly disjoint from `conv(pts) ⊕ B_∞(0, pad)`
 /// via adaptive 4-level Bernstein subdivision (`boxes_apart` with exact `L∞` radius
-/// `pad + hull_pad`, and `slab_apart` along unit `n` with exact `L1(n) * (pad + hull_pad)`).
+/// `pad + hull_pad`, and directed slab projection with outward `L1(n) * (pad + hull_pad + he)`).
 fn local_box_strictly_apart(
     piece: &Piece,
     (s0, s1, t0, t1): Rect,
@@ -2128,7 +2126,7 @@ fn local_box_strictly_apart(
             return false;
         }
         if boxes_apart(sub_p.bounds(), &pts_box, r_linf)
-            || slab_apart(sub_p.points(), pts, n, r_slab)
+            || slab_apart_ivl(&sub_p, pts, n, r_linf, r_slab)
         {
             continue;
         }
@@ -2211,6 +2209,62 @@ fn dot_ivl_inv(v: V3, bnd: Bounds3) -> (f64, f64) {
         acc = add_ivl_inv(acc, scale_ivl_inv(vk, iv));
     }
     acc
+}
+
+/// Outward L1 bound of the actual binary preconditioner row multiplied by Qᵀ.
+/// The chart axes need not be perfectly orthonormal; L1 also bounds L2.
+fn seam_projected_row_bound(row: [f64; 2], q1: V3, q2: V3) -> f64 {
+    let [a, b] = row;
+    q1.into_iter().zip(q2).fold(0.0, |sum, (x, y)| {
+        let component = add_ivl_inv((mul_dn(a, x), mul_up(a, x)), (mul_dn(b, y), mul_up(b, y)));
+        add_up(sum, max_abs_ivl_inv(component))
+    })
+}
+
+/// Strict disjointness of projections of two control hulls, with outward
+/// dot products and the actual axis L1 support of the Cartesian padding.
+/// Retain the prior projected padding as a floor when it is larger.
+fn slab_apart_ivl(a: &Piece, b: &[V3], axis: V3, linf_pad: f64, floor: f64) -> bool {
+    if a.c.is_empty()
+        || b.is_empty()
+        || !(linf_pad.is_finite() && linf_pad >= 0.0 && floor.is_finite() && floor >= 0.0)
+        || !axis.into_iter().all(f64::is_finite)
+    {
+        return false;
+    }
+    let axis_l1 = axis.into_iter().map(f64::abs).fold(0.0, add_up);
+    if !axis_l1.is_finite() {
+        return false;
+    }
+    let outward_radius = mul_up(axis_l1, linf_pad);
+    if !outward_radius.is_finite() {
+        return false;
+    }
+    let radius = outward_radius.max(floor);
+    let bounds = |pts: &[V3]| {
+        pts.iter()
+            .try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
+                let (x, y) = dot_ivl_inv(axis, p.map(|q| (q, q)));
+                (x.is_finite() && y.is_finite() && x <= y).then_some((lo.min(x), hi.max(y)))
+            })
+    };
+    // Project the stored homogeneous net directly, so even exact-from-patch
+    // rational controls incur no unaccounted Cartesian division rounding.
+    let a_bounds = a.c.iter().try_fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(lo, hi), &[x, y, z, w]| {
+            if !(w > 0.0 && [x, y, z, w].into_iter().all(f64::is_finite)) {
+                return None;
+            }
+            let (n_lo, n_hi) = dot_ivl_inv(axis, [(x, x), (y, y), (z, z)]);
+            let (l, h) = (div_dn(n_lo, w), div_up(n_hi, w));
+            (l.is_finite() && h.is_finite() && l <= h).then_some((lo.min(l), hi.max(h)))
+        },
+    );
+    let (Some((a0, a1)), Some((b0, b1))) = (a_bounds, bounds(b)) else {
+        return false;
+    };
+    add_up(a1, radius) < b0 || add_up(b1, radius) < a0
 }
 
 fn max_abs_ivl_inv(a: (f64, f64)) -> f64 {
@@ -2341,9 +2395,134 @@ pub(crate) fn exact_hom_eq(a: H, b: H) -> bool {
 mod tests {
     use super::*;
 
+    fn active_closed_axis_fixture(transpose: bool) {
+        let positions = [(0.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 0.0)];
+        let (poles, degree, count) = if transpose {
+            (
+                [0.0, 1.0]
+                    .into_iter()
+                    .flat_map(|y| positions.map(|(x, z)| [x, y, z]))
+                    .collect(),
+                [1, 3],
+                [2, 4],
+            )
+        } else {
+            (
+                positions
+                    .into_iter()
+                    .flat_map(|(x, z)| [[x, 0.0, z], [x, 1.0, z]])
+                    .collect(),
+                [3, 1],
+                [4, 2],
+            )
+        };
+        let knot = |d: usize| [vec![0.0; d + 1], vec![1.0; d + 1]].concat();
+        let patch = Patch {
+            poles,
+            u_degree: degree[0],
+            v_degree: degree[1],
+            u_count: count[0],
+            v_count: count[1],
+            u_knots: knot(degree[0]),
+            v_knots: knot(degree[1]),
+            weights: None,
+            analytic: None,
+        };
+        assert_eq!(patch.closed(), [!transpose, transpose]);
+        let side = Side::from_patch(&patch, 0).unwrap();
+        let (uv, other) = if transpose {
+            ((0.5, 0.0), (0.5, 1.0))
+        } else {
+            ((0.0, 0.5), (1.0, 0.5))
+        };
+        let p = [0.0, 0.5, 0.0];
+        assert_eq!(side.at(uv.0, uv.1).0, p);
+        assert_eq!(side.at(other.0, other.1).0, p);
+        let clipped = side.conditional_axis_margin_err_on_hull(&[p], uv, 0.0, true);
+        let periodic = side.conditional_axis_margin_err_on_hull(&[p], uv, 0.0, false);
+        eprintln!("active seam evidence transpose={transpose}: clipped={clipped:?}; periodic={periodic:?}");
+        assert!(periodic.is_some_and(|(u, v)| if transpose { v == 0.0 } else { u == 0.0 }));
+        assert!(
+            clipped.is_none_or(|(u, v)| if transpose { v >= 1.0 } else { u >= 1.0 }),
+            "active seam proof regression: a literal endpoint was dropped: {clipped:?}"
+        );
+    }
+
+    #[test]
+    fn astra_proof_regression_closed_u_with_active_clip_keeps_both_preimages() {
+        active_closed_axis_fixture(false);
+    }
+
+    #[test]
+    fn astra_proof_regression_closed_v_with_active_clip_keeps_both_preimages() {
+        active_closed_axis_fixture(true);
+    }
+
+    #[test]
+    fn astra_proof_regression_projected_seam_row_gain_encloses_actual_chart() {
+        // [u_x,u_y] has a squared norm at the subnormal rounding edge.
+        let h = f64::from_bits(0x1e63_8000_0000_0000);
+        let (q1, q2, c) = proj_chart_inverse([h, h, 0.0], [-1.0, 0.25, 0.0]).unwrap();
+        let row = c[0];
+        // Squared length = (225 + 3721)/4096 < 1; directed dot gives a
+        // lower bound for the required Euclidean projection gain of this row.
+        let d: V3 = [15.0 / 64.0, 61.0 / 64.0, 0.0];
+        let d_ivl = d.map(|x| (x, x));
+        let lower = add_ivl_inv(
+            scale_ivl_inv(row[0], dot_ivl_inv(q1, d_ivl)),
+            scale_ivl_inv(row[1], dot_ivl_inv(q2, d_ivl)),
+        )
+        .0;
+        let bound = seam_projected_row_bound(row, q1, q2);
+        assert!(lower.is_finite() && lower > 0.0);
+        eprintln!("gain subcertificate: bound={bound:e}; directed required gain >= {lower:e}");
+        assert!(
+            bound >= lower,
+            "projected seam proof regression: understated gain"
+        );
+    }
+
+    #[test]
+    fn astra_proof_regression_underflow_axis_cannot_exclude_a_touching_hull() {
+        let h = f64::from_bits(0x1e63_8000_0000_0000);
+        let s = f64::from_bits(0x1de0_0000_0000_0000);
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let patch = Patch {
+            u_degree: 1,
+            v_degree: 1,
+            u_count: 2,
+            v_count: 2,
+            poles: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, -s, 0.0],
+                [-s, 0.0, 0.0],
+                [-s, -s, 0.0],
+            ],
+            weights: None,
+            u_knots: knots.clone(),
+            v_knots: knots,
+            analytic: None,
+        };
+        let side = Side::from_patch(&patch, 0).unwrap();
+        let pts = [[h; 3], [h; 3]];
+        // P(0, 0) belongs to the closed h-padded hull.
+        assert_eq!(side.at(0.0, 0.0).0, [0.0; 3]);
+        let outside = side.hull_strictly_outside(&pts, h, None);
+        eprintln!("subnormal slab evidence: outside={outside}");
+        assert!(
+            !outside,
+            "slab proof regression: pruned a true touching origin"
+        );
+    }
+
     #[test]
     fn astra_nonproportional_closed_seam_cannot_claim_control_point_gap() {
-        let delta = det::powi(2.0, -40);
+        for exponent in [-40, -41] {
+            nonproportional_closed_seam_fixture(det::powi(2.0, exponent));
+        }
+    }
+
+    fn nonproportional_closed_seam_fixture(delta: f64) {
         let mut patch = Patch {
             u_degree: 2,
             v_degree: 1,
