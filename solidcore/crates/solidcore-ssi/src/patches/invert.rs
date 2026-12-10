@@ -1909,30 +1909,48 @@ fn check_pieces_continuity(
         let (Some(ep), Some(eq)) = (p.hom_cartesian_err(), q.hom_cartesian_err()) else {
             return None;
         };
-        let hom_sum = add_up(ep, eq);
         if p.is_exact_from_patch() && q.is_exact_from_patch() && edges_exact_equal(e1, e2) {
             return Some(0.0);
         }
+        let (wa0, wb0) = (e1.first()?[3], e2.first()?[3]);
         if e1.len() != e2.len() {
             return None;
         }
+        // A common positive scale makes both rational Bernstein blends use
+        // the same normalized coefficients. Without it, paired Cartesian
+        // control distances say nothing about the seam at a common parameter.
         let mut max_d = 0.0_f64;
         for (&a, &b) in e1.iter().zip(e2) {
-            if !(a[3] > 0.0 && b[3] > 0.0 && a[3].is_finite() && b[3].is_finite()) {
+            if !(a[3] > 0.0
+                && b[3] > 0.0
+                && a.iter().chain(&b).all(|x| x.is_finite())
+                && exact_prod_pair_eq(a[3], wb0, b[3], wa0))
+            {
                 return None;
             }
-            let pa = [a[0] / a[3], a[1] / a[3], a[2] / a[3]];
-            let pb = [b[0] / b[3], b[1] / b[3], b[2] / b[3]];
-            let dist = norm(sub(pa, pb));
+            let mut norm_sq = 0.0;
+            for (&ak, &bk) in a.iter().zip(&b).take(3) {
+                let lo = sub_dn(div_dn(ak, a[3]), div_up(bk, b[3]));
+                let hi = sub_up(div_up(ak, a[3]), div_dn(bk, b[3]));
+                let mag = lo.abs().max(hi.abs());
+                if !mag.is_finite() {
+                    return None;
+                }
+                norm_sq = add_up(norm_sq, mul_up(mag, mag));
+            }
+            let dist = if norm_sq == 0.0 {
+                0.0
+            } else {
+                next_up_1ulp(norm_sq.sqrt())
+            };
             if !(dist.is_finite() && dist <= 1e-12 * size) {
                 return None;
             }
             max_d = max_d.max(dist);
         }
-        Some(add_up(
-            add_up(max_d, hom_sum),
-            mul_up(16.0 * f64::EPSILON, size),
-        ))
+        // The two preprocessing bounds are L-infinity; convert to Euclidean.
+        let hom_sum = mul_up(add_up(ep, eq), next_up_1ulp(3.0_f64.sqrt()));
+        Some(add_up(max_d, hom_sum))
     };
     let interior_edges_ok = |p: &Piece, e1: &[H], q: &Piece, e2: &[H]| -> bool {
         if p.is_exact_from_patch() && q.is_exact_from_patch() {
@@ -2322,6 +2340,46 @@ pub(crate) fn exact_hom_eq(a: H, b: H) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn astra_nonproportional_closed_seam_cannot_claim_control_point_gap() {
+        let delta = det::powi(2.0, -40);
+        let mut patch = Patch {
+            u_degree: 2,
+            v_degree: 1,
+            u_count: 3,
+            v_count: 2,
+            poles: [0.0, 1.0, 0.0]
+                .into_iter()
+                .flat_map(|x| [[x, 0.0, 0.0], [x, 1.0, 0.0]])
+                .collect(),
+            weights: Some(vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0 + delta]),
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            analytic: None,
+        };
+        assert!(patch.closed()[0]);
+        let make_side = |p: &Patch| Side::from_patch(p, 0).unwrap();
+        let side = make_side(&patch);
+        // Same projected poles, but at v=1/2 the jump is δ/(4+2δ).
+        assert!(side.u_seam_jump.is_infinite());
+
+        // A single scale for the entire edge leaves the parameterization unchanged.
+        patch.weights = Some(vec![1.0, 1.0, 1.0, 1.0, 1.0 + delta, 1.0 + delta]);
+        assert!(patch.closed()[0]);
+        assert_eq!(make_side(&patch).u_seam_jump, 0.0);
+
+        // Preserve the supported nonzero case, not just zero or infinity.
+        // Both equal displacement components survive the common weight scale.
+        patch.poles[4][0] = delta / 4.0;
+        patch.poles[5][0] = delta / 4.0;
+        patch.poles[4][2] = delta / 4.0;
+        patch.poles[5][2] = delta / 4.0;
+        assert!(patch.closed()[0]);
+        let jump = make_side(&patch).u_seam_jump;
+        let actual = (delta / 4.0) * 2.0_f64.sqrt();
+        assert!(jump >= actual && jump < 2.0 * actual);
+    }
 
     #[test]
     fn an_approximately_closed_slit_is_not_an_exact_ellipse_seam() {
