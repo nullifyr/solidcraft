@@ -32,7 +32,7 @@
 //! Ported from Form Studio's `src/kernel/intersect.js` (same author) as of its
 //! 2026-10-22 fixes, and grown past it since.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::patches::surface3::Surf;
 
@@ -1677,16 +1677,39 @@ fn same_sampled_arc(a: &[CurvePoint], b: &[CurvePoint]) -> bool {
     if a.len() < 2 || a.len() != b.len() {
         return false;
     }
-    let same_node = |(a, b): (&CurvePoint, &CurvePoint)| {
-        a.p == b.p
-            && a.a == b.a
-            && a.b == b.b
-            && a.p
-                .into_iter()
-                .chain([a.a.u, a.a.v, a.b.u, a.b.v])
-                .all(f64::is_finite)
+    a.iter().zip(b).all(|(a, b)| same_sampled_node(a, b))
+        || a.iter()
+            .zip(b.iter().rev())
+            .all(|(a, b)| same_sampled_node(a, b))
+}
+
+fn same_sampled_node(a: &CurvePoint, b: &CurvePoint) -> bool {
+    a.p == b.p
+        && a.a == b.a
+        && a.b == b.b
+        && a.p
+            .into_iter()
+            .chain([a.a.u, a.a.v, a.b.u, a.b.v])
+            .all(f64::is_finite)
+}
+
+/// Two complementary arcs may have the same distinct, finite endpoint
+/// records. Test the selected splice and closure, not an unordered proximity
+/// relation. A witness applies only to this isolated two-arc cycle.
+fn exact_two_arc_cycle(a: &Arc, b: &Arc) -> bool {
+    let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
+        a.points.first(),
+        a.points.last(),
+        b.points.first(),
+        b.points.last(),
+    ) else {
+        return false;
     };
-    a.iter().zip(b).all(same_node) || a.iter().zip(b.iter().rev()).all(same_node)
+    a0.p != a1.p
+        && a0.a != a1.a
+        && a0.b != a1.b
+        && same_sampled_node(a1, b0)
+        && same_sampled_node(a0, b1)
 }
 
 /// Resolve exact mixed-kind duplicate records before the legacy proximity test.
@@ -1754,6 +1777,72 @@ fn rank_contact_twins(arcs: &[Arc]) -> Option<Vec<TwinDecision>> {
     Some(out)
 }
 
+/// The legacy proximity-twin heuristic. It cannot distinguish two nearby
+/// branches without using their complete sampled tracks.
+fn proximity_twin(a: &[CurvePoint], b: &[CurvePoint], link: f64) -> bool {
+    let endpoints = |p: &[CurvePoint]| Some((p.first()?.p, p.last()?.p, p.get(p.len() >> 1)?.p));
+    let (Some((a0, a1, am)), Some((b0, b1, bm))) = (endpoints(a), endpoints(b)) else {
+        return false;
+    };
+    let ends = (norm(sub(a0, b0)) < link && norm(sub(a1, b1)) < link)
+        || (norm(sub(a0, b1)) < link && norm(sub(a1, b0)) < link);
+    ends && norm(sub(am, bm)) < link * 1e3
+}
+
+type JoinConflicts = HashSet<(usize, usize)>;
+
+fn can_join_members(conflicts: &JoinConflicts, a: &[usize], b: &[usize]) -> bool {
+    conflicts.is_empty()
+        || !a
+            .iter()
+            .any(|&i| b.iter().any(|&j| conflicts.contains(&(i.min(j), i.max(j)))))
+}
+
+/// Carry original arc indices through all stitches. If a ranked survivor
+/// protects a nearby arc from legacy deletion, they must not be joined back
+/// together by a different proximity heuristic, even through another chain.
+struct JoinLineage<'a> {
+    conflicts: &'a JoinConflicts,
+    groups: Option<Vec<Vec<usize>>>,
+}
+
+impl<'a> JoinLineage<'a> {
+    fn new(conflicts: &'a JoinConflicts) -> Self {
+        Self {
+            conflicts,
+            groups: (!conflicts.is_empty()).then(Vec::new),
+        }
+    }
+
+    fn push(&mut self, chain: Vec<usize>) {
+        if let Some(groups) = self.groups.as_mut() {
+            groups.push(chain);
+        }
+    }
+
+    fn can_join(&self, i: usize, j: usize) -> bool {
+        self.groups.as_ref().is_none_or(|groups| {
+            groups
+                .get(i)
+                .zip(groups.get(j))
+                .is_some_and(|(a, b)| can_join_members(self.conflicts, a, b))
+        })
+    }
+
+    fn join(&mut self, keep: usize, drop: usize) {
+        if let Some(groups) = self.groups.as_mut() {
+            // Indices have been checked by can_join; keep the same order as
+            // the corresponding Curve vector during its append and removal.
+            if let Some(tail) = groups.get_mut(drop).map(std::mem::take) {
+                if let Some(head) = groups.get_mut(keep) {
+                    head.extend(tail);
+                }
+                groups.remove(drop);
+            }
+        }
+    }
+}
+
 /// Arcs joined end to start into curves; an arc traced twice (along a piece
 /// boundary, either way) is kept once. No curve runs through a vertex (where branches
 /// cross): curves end there, as the edges of the intersection's graph. Arcs of
@@ -1764,7 +1853,7 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
     let key_of = |p: V3| p.map(|x| (x / cell).floor() as i64);
     let ranked = rank_contact_twins(&arcs);
     let mut unique: Vec<Arc> = Vec::new();
-    let mut protected = Vec::new();
+    let mut protected: Vec<bool> = Vec::new();
     for (i, arc) in arcs.into_iter().enumerate() {
         let keep_ranked = match ranked.as_ref().and_then(|decisions| decisions.get(i)) {
             Some(TwinDecision::Discard) => continue,
@@ -1773,40 +1862,42 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
         };
         let kind = arc.kind;
         let points = unfolded(arc.points, ctx.link);
-        let (Some(first), Some(last), Some(middle)) =
-            (points.first(), points.last(), points.get(points.len() >> 1))
-        else {
+        if points.is_empty() {
             continue;
-        };
-        let (first, last, middle) = (first.p, last.p, middle.p);
+        }
         // Either way along: an edge both patches' fields trace, one from each
         // side, ran opposite ways, and joined end to start with its copy it was
         // a closed loop of twice its length (ssi-corpus
         // y23_t6_ex6_four_boundary_curves).
         let twin = unique.iter().zip(&protected).any(|(other, &other_ranked)| {
-            // Equal mixed-kind records have already been settled. Do not let
-            // an ambiguous same-kind proximity test displace that witness, or
-            // use it to suppress a different record.
-            if keep_ranked || other_ranked || other.kind != kind {
-                return false;
-            }
-            let (Some(o_first), Some(o_last), Some(o_middle)) = (
-                other.points.first(),
-                other.points.last(),
-                other.points.get(other.points.len() >> 1),
-            ) else {
-                return false;
-            };
-            let (o_first, o_last) = (o_first.p, o_last.p);
-            let ends = (norm(sub(o_first, first)) < ctx.link && norm(sub(o_last, last)) < ctx.link)
-                || (norm(sub(o_first, last)) < ctx.link && norm(sub(o_last, first)) < ctx.link);
-            ends && norm(sub(o_middle.p, middle)) < ctx.link * 1e3
+            !keep_ranked
+                && !other_ranked
+                && other.kind == kind
+                && proximity_twin(&other.points, &points, ctx.link)
         });
         if !twin {
             unique.push(Arc { kind, points });
             protected.push(keep_ranked);
         }
     }
+    let mut conflicts = JoinConflicts::new();
+    for (i, &is_ranked) in protected.iter().enumerate() {
+        if !is_ranked {
+            continue;
+        }
+        let Some(ranked) = unique.get(i) else {
+            continue;
+        };
+        for (j, other) in unique.iter().enumerate() {
+            if j != i
+                && ranked.kind == other.kind
+                && proximity_twin(&ranked.points, &other.points, ctx.link)
+            {
+                conflicts.insert((i.min(j), i.max(j)));
+            }
+        }
+    }
+    let mut lineage = JoinLineage::new(&conflicts);
     let mut starts: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
     for (index, arc) in unique.iter().enumerate() {
         let Some(start) = arc.points.first() else {
@@ -1825,7 +1916,7 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
         }
     }
     let mut used = vec![false; unique.len()];
-    let following = |index: usize, used: &[bool]| -> Option<usize> {
+    let following = |index: usize, used: &[bool], chain: &[usize]| -> Option<(usize, bool)> {
         let arc = unique.get(index)?;
         let end = arc.points.last()?.p;
         if at_vertex(end) {
@@ -1835,15 +1926,26 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
             .get(&key_of(end))?
             .iter()
             .copied()
-            .find(|&candidate| {
-                used.get(candidate).is_some_and(|&u| !u)
-                    && unique.get(candidate).is_some_and(|other| {
-                        other.kind == arc.kind
-                            && other
-                                .points
-                                .first()
-                                .is_some_and(|q| norm(sub(q.p, end)) < ctx.link)
-                    })
+            .find_map(|candidate| {
+                if used.get(candidate).is_none_or(|&u| u) {
+                    return None;
+                }
+                let other = unique.get(candidate)?;
+                if other.kind != arc.kind
+                    || !other
+                        .points
+                        .first()
+                        .is_some_and(|q| norm(sub(q.p, end)) < ctx.link)
+                {
+                    return None;
+                }
+                if can_join_members(&conflicts, chain, std::slice::from_ref(&candidate)) {
+                    Some((candidate, false))
+                } else if chain.len() == 1 && exact_two_arc_cycle(arc, other) {
+                    Some((candidate, true))
+                } else {
+                    None
+                }
             })
     };
     let mut curves: Vec<Curve> = Vec::new();
@@ -1856,16 +1958,22 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
             continue;
         };
         let mut chain = vec![first];
-        let mut next = following(first, &used);
-        while let Some(n) = next {
+        let mut next = following(first, &used, &chain);
+        let mut exact_cycle = false;
+        while let Some((n, closes_exactly)) = next {
             if let Some(u) = used.get_mut(n) {
                 *u = true;
             }
             chain.push(n);
-            next = following(n, &used);
+            if closes_exactly {
+                // Do not use this local exact splice to permit any third arc.
+                exact_cycle = true;
+                break;
+            }
+            next = following(n, &used, &chain);
         }
         let mut points: Vec<CurvePoint> = Vec::new();
-        for index in chain {
+        for &index in &chain {
             let skip = usize::from(!points.is_empty());
             if let Some(part) = unique.get(index).and_then(|arc| arc.points.get(skip..)) {
                 points.extend_from_slice(part);
@@ -1874,7 +1982,13 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
         let closed = points
             .first()
             .zip(points.last())
-            .is_some_and(|(first, last)| norm(sub(first.p, last.p)) < ctx.link);
+            .is_some_and(|(first, last)| {
+                if exact_cycle {
+                    same_sampled_node(first, last)
+                } else {
+                    norm(sub(first.p, last.p)) < ctx.link
+                }
+            });
         if closed {
             points.pop();
         }
@@ -1883,6 +1997,7 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
             kind,
             points,
         });
+        lineage.push(chain);
     }
     // An open chain may have been started in its middle: join chains whose ends meet.
     loop {
@@ -1905,6 +2020,7 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
                         .points
                         .first()
                         .is_some_and(|q| norm(sub(q.p, end)) < ctx.link)
+                    && lineage.can_join(i, j)
                 {
                     joined = Some((i, j));
                     break 'search;
@@ -1930,9 +2046,10 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
             curve.closed = true;
             curve.points.pop();
         }
+        lineage.join(i, j);
         curves.remove(j);
     }
-    through_vertices(&mut curves, vertices, ctx.link);
+    through_vertices(&mut curves, vertices, ctx.link, &mut lineage);
     // An open curve within the resolution of a vertex it touches is that
     // vertex's (a tangent stretch's sliver where two loops meet, five points
     // within 1e-4, ssi-corpus y23_fig1e_loops_touching); one of no length is none.
@@ -1961,7 +2078,12 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
 /// arcs between the same two vertices a lens's width apart, read as one curve
 /// lying on another (ssi-corpus `y23_t2_ex3_loop_two_curves`); the vertices are
 /// reported apart (`Intersection::vertices`).
-fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
+fn through_vertices(
+    curves: &mut Vec<Curve>,
+    vertices: &[V3],
+    link: f64,
+    lineage: &mut JoinLineage<'_>,
+) {
     // The direction away from a curve's end: to its first point some links off.
     let away = |c: &Curve, at_end: bool| -> V3 {
         let (Some(first), Some(last)) = (c.points.first(), c.points.last()) else {
@@ -2008,7 +2130,7 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
             for (a, &(i, i_end)) in ends.iter().enumerate() {
                 let kind_i = curves.get(i).map(|c| c.kind);
                 for &(j, j_end) in ends.iter().skip(a + 1) {
-                    if curves.get(j).map(|c| c.kind) != kind_i {
+                    if curves.get(j).map(|c| c.kind) != kind_i || !lineage.can_join(i, j) {
                         continue;
                     }
                     let d = dot(away_of(i, i_end), away_of(j, j_end));
@@ -2051,6 +2173,7 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
                 points: head,
             };
         }
+        lineage.join(keep, drop);
         curves.remove(drop);
     }
 }
@@ -2205,6 +2328,193 @@ mod tests {
                 assert_eq!(joined.len(), 2);
                 assert!(joined.iter().any(|c| c.kind == CurveKind::Crossing));
                 assert!(joined.iter().any(|c| c.kind == distinct.kind));
+            }
+        }
+    }
+
+    fn arbitration_context() -> Ctx {
+        Ctx {
+            tolerance: 1e-11,
+            link: 1e-7,
+            resolution: 1e-5,
+            pad: 1e-12,
+            max_step: 0.02,
+            max_turn: 0.06,
+            budget: 1000,
+            visits: 0,
+        }
+    }
+
+    fn crossing_track(y: f64, va: f64, vb: f64) -> Arc {
+        let mut points = arc(&[[0.0, y, 0.0], [0.5, y, 0.0], [1.0, y, 0.0]]);
+        for q in &mut points {
+            let [x, _, _] = q.p;
+            q.a.u = x;
+            q.a.v = va;
+            q.b.u = 1.0 - x;
+            q.b.v = vb;
+        }
+        Arc {
+            kind: CurveKind::Crossing,
+            points,
+        }
+    }
+
+    fn track(p: &[CurvePoint]) -> Vec<(V3, Param, Param)> {
+        p.iter().map(|q| (q.p, q.a, q.b)).collect()
+    }
+
+    fn assert_open_crossing_tracks(
+        curves: &[Curve],
+        expected: &[Vec<(V3, Param, Param)>],
+        fixture: &str,
+    ) {
+        assert_eq!(curves.len(), expected.len(), "{fixture}");
+        assert!(
+            curves
+                .iter()
+                .all(|c| c.kind == CurveKind::Crossing && !c.closed),
+            "{fixture}"
+        );
+        let actual: Vec<_> = curves.iter().map(|c| track(&c.points)).collect();
+        for original in expected {
+            assert!(actual.contains(original), "{fixture}: lost original track");
+        }
+    }
+
+    #[test]
+    fn ranked_twin_and_nearby_crossing_keep_both_parameter_tracks() {
+        let ctx = arbitration_context();
+        let primary = crossing_track(0.0, 0.25, 0.375);
+        let mut twin = primary.clone();
+        twin.kind = CurveKind::Tangent;
+        twin.points.reverse();
+        for reverse in [false, true] {
+            let mut parallel = crossing_track(2e-8, 0.625, 0.75);
+            if reverse {
+                parallel.points.reverse();
+            }
+            let expected = [track(&primary.points), track(&parallel.points)];
+            for (order, arcs) in [
+                [&primary, &twin, &parallel],
+                [&primary, &parallel, &twin],
+                [&twin, &primary, &parallel],
+                [&twin, &parallel, &primary],
+                [&parallel, &primary, &twin],
+                [&parallel, &twin, &primary],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let result = join_arcs(arcs.into_iter().cloned().collect(), &[], &ctx);
+                assert_open_crossing_tracks(
+                    &result,
+                    &expected,
+                    &format!("order {order}, reversed {reverse}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn protected_near_twins_cannot_rejoin_through_an_unrelated_continuation() {
+        let ctx = arbitration_context();
+        let primary = crossing_track(0.0, 0.25, 0.375);
+        let mut twin = primary.clone();
+        twin.kind = CurveKind::Tangent;
+        twin.points.reverse();
+        let mut parallel = crossing_track(2e-8, 0.625, 0.75);
+        parallel.points.reverse();
+        let end = [1.0, 1.1e-7, 0.0];
+        for scenario in 0..3 {
+            let last = if scenario == 2 { end } else { [1.0, 6e-8, 0.0] };
+            let continuation = Arc {
+                kind: CurveKind::Crossing,
+                points: arc(&[[1.0, 0.0, 0.0], [2.0, 1e-8, 0.0], last]),
+            };
+            let (arcs, vertices, expected) = if scenario == 1 {
+                // Starting with the continuation legitimately follows it into
+                // parallel. The subsequent chain repair must not add primary.
+                let mut merged = track(&continuation.points);
+                merged.extend(track(&parallel.points).into_iter().skip(1));
+                (
+                    [&continuation, &primary, &twin, &parallel],
+                    &[][..],
+                    [track(&primary.points), merged],
+                )
+            } else {
+                // Primary can legitimately continue into the third arc. The
+                // regular follower (0) or thru-vertex pass (2) must not then
+                // attach the conflicting parallel source.
+                let mut merged = track(&primary.points);
+                merged.extend(track(&continuation.points).into_iter().skip(1));
+                (
+                    [&primary, &twin, &continuation, &parallel],
+                    if scenario == 2 {
+                        std::slice::from_ref(&end)
+                    } else {
+                        &[]
+                    },
+                    [merged, track(&parallel.points)],
+                )
+            };
+            let result = join_arcs(arcs.into_iter().cloned().collect(), vertices, &ctx);
+            assert_open_crossing_tracks(&result, &expected, &format!("stitch scenario {scenario}"));
+        }
+    }
+
+    #[test]
+    fn ranked_near_lens_requires_both_exact_selected_endpoint_records() {
+        let ctx = arbitration_context();
+        let primary = crossing_track(0.0, 0.25, 0.375);
+        let primary_head = *primary.points.first().unwrap();
+        let primary_tail = *primary.points.last().unwrap();
+        let mut twin = primary.clone();
+        twin.kind = CurveKind::Tangent;
+        twin.points.reverse();
+
+        for both in [false, true] {
+            let mut complementary = crossing_track(2e-8, 0.625, 0.75);
+            complementary.points.reverse();
+            *complementary.points.first_mut().unwrap() = primary_tail;
+            if both {
+                *complementary.points.last_mut().unwrap() = primary_head;
+            }
+            let expected = [track(&primary.points), track(&complementary.points)];
+            for (order, arcs) in [
+                [&primary, &twin, &complementary],
+                [&primary, &complementary, &twin],
+                [&twin, &primary, &complementary],
+                [&twin, &complementary, &primary],
+                [&complementary, &primary, &twin],
+                [&complementary, &twin, &primary],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let result = join_arcs(arcs.into_iter().cloned().collect(), &[], &ctx);
+                let fixture = format!("order {order}, both endpoints {both}");
+                if both {
+                    let [curve] = &result[..] else {
+                        panic!("{fixture}: exact lens should close as one curve");
+                    };
+                    assert_eq!(curve.kind, CurveKind::Crossing, "{fixture}");
+                    assert!(curve.closed, "{fixture}");
+                    let mut cycle = track(&primary.points);
+                    cycle.extend(track(&complementary.points).into_iter().skip(1).take(1));
+                    let got = track(&curve.points);
+                    assert_eq!(got.len(), cycle.len(), "{fixture}");
+                    assert!(
+                        (0..cycle.len()).any(|offset| {
+                            got.iter()
+                                .zip(cycle.iter().cycle().skip(offset))
+                                .all(|(a, b)| a == b)
+                        }),
+                        "{fixture}: exact cycle changed a stored endpoint or interior track"
+                    );
+                } else {
+                    assert_open_crossing_tracks(&result, &expected, &fixture);
+                }
             }
         }
     }
