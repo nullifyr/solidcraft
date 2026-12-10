@@ -42,6 +42,7 @@ mod quadric;
 pub mod shapes;
 mod small;
 pub mod surface3;
+pub mod sweep_events;
 mod taylor;
 mod trace2d;
 
