@@ -1564,6 +1564,104 @@ fn unfolded(arc: Vec<CurvePoint>, link: f64) -> Vec<CurvePoint> {
     arc
 }
 
+#[derive(Clone, Copy)]
+enum TwinDecision {
+    Keep,
+    KeepRanked,
+    Discard,
+}
+
+fn contact_rank(kind: CurveKind) -> Option<u8> {
+    match kind {
+        CurveKind::Crossing => Some(3),
+        CurveKind::Tangent => Some(2),
+        CurveKind::RegionBoundary => None,
+    }
+}
+
+/// Equality of the *stored polyline and both parameter tracks*, up to reversal.
+/// This does not prove two separately sampled continuous branches coincide.
+fn same_sampled_arc(a: &[CurvePoint], b: &[CurvePoint]) -> bool {
+    if a.len() < 2 || a.len() != b.len() {
+        return false;
+    }
+    let same_node = |(a, b): (&CurvePoint, &CurvePoint)| {
+        a.p == b.p
+            && a.a == b.a
+            && a.b == b.b
+            && a.p
+                .into_iter()
+                .chain([a.a.u, a.a.v, a.b.u, a.b.v])
+                .all(f64::is_finite)
+    };
+    a.iter().zip(b).all(same_node) || a.iter().zip(b.iter().rev()).all(same_node)
+}
+
+/// Resolve exact mixed-kind duplicate records before the legacy proximity test.
+/// Exact sample equality is transitive; no chain of pairwise distance tests can
+/// consume a different branch. Keep the winner's own index, direction and UVs.
+fn rank_contact_twins(arcs: &[Arc]) -> Option<Vec<TwinDecision>> {
+    struct Group {
+        first: usize,
+        winner: (u8, usize),
+        rest: Vec<usize>,
+        mixed: bool,
+    }
+    type EndpointKey = (usize, [u64; 3], [u64; 3]);
+    let mut ranks = arcs.iter().filter_map(|arc| contact_rank(arc.kind));
+    let first = ranks.next()?;
+    if !ranks.any(|rank| rank != first) {
+        return None;
+    }
+
+    let mut bins: HashMap<EndpointKey, Vec<Group>> = HashMap::new();
+    // Signed zeros denote the same coordinate for equality and bucketing.
+    let bits = |p: V3| p.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
+    for (i, arc) in arcs.iter().enumerate() {
+        let Some(rank) = contact_rank(arc.kind) else {
+            continue;
+        };
+        let Some((a, b)) = arc.points.first().zip(arc.points.last()) else {
+            continue;
+        };
+        let (a, b) = (bits(a.p), bits(b.p));
+        let groups = bins
+            .entry((arc.points.len(), a.min(b), a.max(b)))
+            .or_default();
+        if let Some(group) = groups.iter_mut().find(|g| {
+            arcs.get(g.first)
+                .is_some_and(|other| same_sampled_arc(&other.points, &arc.points))
+        }) {
+            group.mixed |= rank != group.winner.0;
+            if rank > group.winner.0 {
+                group.winner = (rank, i);
+            }
+            group.rest.push(i);
+        } else {
+            groups.push(Group {
+                first: i,
+                winner: (rank, i),
+                rest: Vec::new(),
+                mixed: false,
+            });
+        }
+    }
+
+    let mut out = vec![TwinDecision::Keep; arcs.len()];
+    for group in bins.into_values().flatten().filter(|g| g.mixed) {
+        for i in std::iter::once(group.first).chain(group.rest) {
+            if let Some(d) = out.get_mut(i) {
+                *d = if i == group.winner.1 {
+                    TwinDecision::KeepRanked
+                } else {
+                    TwinDecision::Discard
+                };
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Arcs joined end to start into curves; an arc traced twice (along a piece
 /// boundary, either way) is kept once. No curve runs through a vertex (where branches
 /// cross): curves end there, as the edges of the intersection's graph. Arcs of
@@ -1572,8 +1670,15 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
     let at_vertex = |p: V3| vertices.iter().any(|&v| norm(sub(v, p)) < ctx.link);
     let cell = ctx.link * 4.0;
     let key_of = |p: V3| p.map(|x| (x / cell).floor() as i64);
+    let ranked = rank_contact_twins(&arcs);
     let mut unique: Vec<Arc> = Vec::new();
-    for arc in arcs {
+    let mut protected = Vec::new();
+    for (i, arc) in arcs.into_iter().enumerate() {
+        let keep_ranked = match ranked.as_ref().and_then(|decisions| decisions.get(i)) {
+            Some(TwinDecision::Discard) => continue,
+            Some(TwinDecision::KeepRanked) => true,
+            Some(TwinDecision::Keep) | None => false,
+        };
         let kind = arc.kind;
         let points = unfolded(arc.points, ctx.link);
         let (Some(first), Some(last), Some(middle)) =
@@ -1586,7 +1691,13 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
         // side, ran opposite ways, and joined end to start with its copy it was
         // a closed loop of twice its length (ssi-corpus
         // y23_t6_ex6_four_boundary_curves).
-        let twin = unique.iter().any(|other| {
+        let twin = unique.iter().zip(&protected).any(|(other, &other_ranked)| {
+            // Equal mixed-kind records have already been settled. Do not let
+            // an ambiguous same-kind proximity test displace that witness, or
+            // use it to suppress a different record.
+            if keep_ranked || other_ranked || other.kind != kind {
+                return false;
+            }
             let (Some(o_first), Some(o_last), Some(o_middle)) = (
                 other.points.first(),
                 other.points.last(),
@@ -1601,6 +1712,7 @@ fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
         });
         if !twin {
             unique.push(Arc { kind, points });
+            protected.push(keep_ranked);
         }
     }
     let mut starts: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
@@ -1947,5 +2059,61 @@ mod tests {
         assert_eq!(through.len(), 2);
         assert_eq!(through[0].kind, CurveKind::Crossing);
         assert_eq!(through[1].kind, CurveKind::Tangent);
+    }
+
+    #[test]
+    fn rank_only_fully_sampled_mixed_kind_twins() {
+        let ctx = Ctx {
+            tolerance: 1e-11,
+            link: 1e-7,
+            resolution: 1e-5,
+            pad: 1e-12,
+            max_step: 0.02,
+            max_turn: 0.06,
+            budget: 1000,
+            visits: 0,
+        };
+        let crossing = Arc {
+            kind: CurveKind::Crossing,
+            points: arc(&[[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        };
+        let mut tangent = crossing.clone();
+        tangent.kind = CurveKind::Tangent;
+        tangent.points.reverse();
+        for pair in [
+            vec![crossing.clone(), tangent.clone()],
+            vec![tangent.clone(), crossing.clone()],
+        ] {
+            let joined = join_arcs(pair, &[], &ctx);
+            assert_eq!(joined.len(), 1);
+            assert_eq!(joined[0].kind, CurveKind::Crossing);
+            assert_eq!(joined[0].points[0].p, crossing.points[0].p);
+        }
+
+        // Same world polyline but a distinct parameter track on B.
+        let mut different_uv = tangent.clone();
+        different_uv.points[1].b.v = 0.25;
+        // Partial overlap and distinct nearby arcs are not full twins either.
+        let partial = Arc {
+            kind: CurveKind::Tangent,
+            points: arc(&[[0.5, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        };
+        let nearby = Arc {
+            kind: CurveKind::Tangent,
+            points: arc(&[[0.0, 2e-8, 0.0], [0.5, 2e-8, 0.0], [1.0, 2e-8, 0.0]]),
+        };
+        let mut region = tangent;
+        region.kind = CurveKind::RegionBoundary;
+        for distinct in [different_uv, partial, nearby, region] {
+            for pair in [
+                vec![crossing.clone(), distinct.clone()],
+                vec![distinct.clone(), crossing.clone()],
+            ] {
+                let joined = join_arcs(pair, &[], &ctx);
+                assert_eq!(joined.len(), 2);
+                assert!(joined.iter().any(|c| c.kind == CurveKind::Crossing));
+                assert!(joined.iter().any(|c| c.kind == distinct.kind));
+            }
+        }
     }
 }
