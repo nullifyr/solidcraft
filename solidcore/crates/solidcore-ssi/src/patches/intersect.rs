@@ -52,6 +52,13 @@ use crate::patches::trace2d;
 use crate::patches::Error;
 use solidcore::math::det;
 
+mod refusal_witness;
+
+enum PassResult {
+    Answer(Intersection),
+    RefusalWitness,
+}
+
 /// Every option [`intersect_bodies`] takes. Lengths are fractions of the bodies' size.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -254,8 +261,9 @@ pub fn intersect_bodies(
             .collect()
     };
     let (pre_a, pre_b) = (quadric(body_a, body_b), quadric(body_b, body_a));
-    match intersect_with(body_a, body_b, &short, &pre_a, &pre_b, false) {
-        Err(refused @ Error::Tangent { .. }) => {
+    match intersect_pass(body_a, body_b, &short, &pre_a, &pre_b, false, true) {
+        first @ (Err(Error::Tangent { .. }) | Ok(PassResult::RefusalWitness)) => {
+            let exact_refusal = first.err();
             let (mut forms_a, mut forms_b) = (none(body_a), none(body_b));
             let mut fitters: Vec<(bool, usize, Fitter)> = body_a
                 .iter()
@@ -313,16 +321,49 @@ pub fn intersect_bodies(
             // (`trace2d::trace_local`), only once the forms are known not to
             // exist: where one does, its exact field is the better proof, and a
             // local field taken first left eight such cases wrong.
+            #[cfg(test)]
+            if refusal_witness::test_mode() == 1 {
+                forms_a.fill(None);
+                forms_b.fill(None);
+            }
             if forms_a.iter().chain(&forms_b).all(Option::is_none) {
+                // Without a fitted form, the first refusal's location and
+                // budget reason may be observable. Recover it verbatim.
+                let refused = if let Some(e) = exact_refusal {
+                    e
+                } else {
+                    #[cfg(test)]
+                    refusal_witness::count(7);
+                    match intersect_pass(body_a, body_b, &short, &pre_a, &pre_b, false, false) {
+                        Err(e @ Error::Tangent { .. }) => e,
+                        Err(e) => return Err(e),
+                        Ok(PassResult::Answer(answer)) => return Ok(answer),
+                        Ok(PassResult::RefusalWitness) => {
+                            return Err(Error::BadPatch(
+                                "unexpected repeated refusal witness".into(),
+                            ))
+                        }
+                    }
+                };
                 if short.budget < options.budget && exhausted(&refused) {
                     return intersect_with(body_a, body_b, options, &pre_a, &pre_b, true);
                 }
                 return intersect_with(body_a, body_b, options, &pre_a, &pre_b, true)
                     .map_err(|_| refused);
             }
+            #[cfg(test)]
+            {
+                if exact_refusal.is_none() {
+                    refusal_witness::count(6);
+                }
+                if refusal_witness::test_mode() == 2 {
+                    return Err(Error::BadPatch("test failure from the fitted retry".into()));
+                }
+            }
             intersect_with(body_a, body_b, options, &forms_a, &forms_b, true)
         }
-        other => other,
+        Ok(PassResult::Answer(answer)) => Ok(answer),
+        Err(e) => Err(e),
     }
 }
 
@@ -348,6 +389,23 @@ fn intersect_with(
     forms_b: &[Option<Algebraic>],
     local: bool,
 ) -> Result<Intersection, Error> {
+    match intersect_pass(body_a, body_b, options, forms_a, forms_b, local, false)? {
+        PassResult::Answer(answer) => Ok(answer),
+        PassResult::RefusalWitness => Err(Error::BadPatch(
+            "unexpected refusal witness outside the first pass".into(),
+        )),
+    }
+}
+
+fn intersect_pass(
+    body_a: &[Patch],
+    body_b: &[Patch],
+    options: &Options,
+    forms_a: &[Option<Algebraic>],
+    forms_b: &[Option<Algebraic>],
+    local: bool,
+    allow_witness: bool,
+) -> Result<PassResult, Error> {
     let fields_a: Vec<Option<Field>> = body_a
         .iter()
         .zip(forms_a)
@@ -508,6 +566,27 @@ fn intersect_with(
             }
         }
     }
+    // This is after all intersection-discovery shortcuts. In the strictly
+    // no-field, nonlocal traversal, an unresolved reachable terminal forces
+    // refusal (or an earlier budget refusal) before any deferred leaf traces.
+    if allow_witness
+        && !local
+        && coincident.is_empty()
+        && body_a.len() == 1
+        && body_b.len() == 1
+        && fields_a.iter().chain(&fields_b).all(Option::is_none)
+    {
+        #[cfg(test)]
+        let allow_witness = refusal_witness::test_enabled();
+        if allow_witness {
+            if let ([a], [b]) = (pieces_a.as_slice(), pieces_b.as_slice()) {
+                if refusal_witness::witness(a, b, &ctx) {
+                    return Ok(PassResult::RefusalWitness);
+                }
+            }
+        }
+    }
+
     // A piece that the other patch's analytic surface proves apart from it is
     // dropped from the search, whatever its box and normal cone say.
     let analytic_apart = |a: &Piece, b: &Piece| {
@@ -593,13 +672,7 @@ fn intersect_with(
                         }
                     }
                 }
-                let split_a = if a.size() >= b.size() {
-                    a.size() >= ctx.resolution
-                } else {
-                    b.size() < ctx.resolution
-                };
-                let piece = if split_a { a } else { b };
-                if piece.size() < ctx.resolution {
+                let Some((split_a, dir)) = subdivision(a, b, ctx.resolution) else {
                     let at = a.evaluate(0.5, 0.5).point;
                     return Err(Error::Tangent {
                         at: Some(at),
@@ -608,8 +681,8 @@ fn intersect_with(
                             at[0], at[1], at[2]
                         ),
                     });
-                }
-                let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
+                };
+                let piece = if split_a { a } else { b };
                 for half in piece.halves(dir) {
                     stack.push(if split_a { (half, b) } else { (a, half) });
                 }
@@ -637,7 +710,7 @@ fn intersect_with(
             unique_vertices.push(v);
         }
     }
-    Ok(Intersection {
+    Ok(PassResult::Answer(Intersection {
         curves,
         points,
         vertices: unique_vertices,
@@ -649,7 +722,26 @@ fn intersect_with(
             leaves: leaves.len(),
             arcs: arc_count,
         },
-    })
+    }))
+}
+
+/// Choose exactly the same side, axis and resolution stop for the reference
+/// traversal and for the refusal probe. Relational comparisons are kept as
+/// written: replacing the second comparison with a negated one treats NaN
+/// differently.
+#[inline]
+fn subdivision(a: &Piece, b: &Piece, resolution: f64) -> Option<(bool, usize)> {
+    let split_a = if a.size() >= b.size() {
+        a.size() >= resolution
+    } else {
+        b.size() < resolution
+    };
+    let piece = if split_a { a } else { b };
+    if piece.size() < resolution {
+        return None;
+    }
+    let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
+    Some((split_a, dir))
 }
 
 /// The item of a per-patch list that a piece's patch has (its patch, its

@@ -133,8 +133,8 @@ fn split_into_at(
     }
 }
 
-/// The two halves at 1/2 of the control points of a Bézier curve (homogeneous):
-/// de Casteljau on `work`, which holds the curve and is used up.
+/// Reference nominal midpoint splitter for the bitwise subdivision regression.
+#[cfg(test)]
 fn halve_into(work: &mut [H], left: impl FnMut(usize, H), right: impl FnMut(usize, H)) {
     split_into_at(work, 0.5, left, right);
 }
@@ -165,23 +165,54 @@ fn split_ivl_into_at(
     }
 }
 
+/// The directed interval for one rounded homogeneous control pole.
+fn hom_pole_ivl(h: H, e: H) -> HIvl {
+    let [x, y, z, w] = h;
+    let [ex, ey, ez, ew] = e;
+    let enclosure = |v: f64, ek: f64| {
+        if !(v.is_finite() && ek.is_finite() && ek >= 0.0) {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        } else if ek == 0.0 {
+            (v, v)
+        } else {
+            (sub_dn(v, ek), add_up(v, ek))
+        }
+    };
+    [
+        enclosure(x, ex),
+        enclosure(y, ey),
+        enclosure(z, ez),
+        enclosure(w, ew),
+    ]
+}
+
 /// Builds per-control-point homogeneous interval enclosures from nominal `c`
 /// and optional per-pole `c_err` (falling back to `hom_err`).
 fn hom_ivls_of(c: &[H], c_err: Option<&[[f64; 4]]>, hom_err: [f64; 4]) -> Vec<HIvl> {
     let mut out = Vec::with_capacity(c.len());
     for (idx, &h) in c.iter().enumerate() {
         let e = c_err.and_then(|v| v.get(idx).copied()).unwrap_or(hom_err);
-        let mut row = [(0.0, 0.0); 4];
-        for ((slot, &v), &ek) in row.iter_mut().zip(&h).zip(&e) {
-            *slot = if !(v.is_finite() && ek.is_finite() && ek >= 0.0) {
-                (f64::NEG_INFINITY, f64::INFINITY)
-            } else if ek == 0.0 {
-                (v, v)
-            } else {
-                (sub_dn(v, ek), add_up(v, ek))
-            };
+        out.push(hom_pole_ivl(h, e));
+    }
+    out
+}
+
+/// Reduce a directed control-pole interval to the symmetric error used by Piece.
+fn hom_pole_err(h: H, ivl: HIvl, hom_err: &mut H) -> H {
+    let mut out = [0.0; 4];
+    for ((e_slot, pe_slot), (v, (lo, hi))) in
+        hom_err.iter_mut().zip(&mut out).zip(h.into_iter().zip(ivl))
+    {
+        if !(v.is_finite() && lo.is_finite() && hi.is_finite() && lo <= hi) {
+            *pe_slot = f64::INFINITY;
+            *e_slot = f64::INFINITY;
+        } else if lo != hi || lo != v {
+            let d_lo = sub_up(v, lo).max(0.0);
+            let d_hi = sub_up(hi, v).max(0.0);
+            let d = d_lo.max(d_hi);
+            *pe_slot = d;
+            *e_slot = e_slot.max(d);
         }
-        out.push(row);
     }
     out
 }
@@ -195,23 +226,8 @@ fn err_from_hom_ivls(c: &[H], ivls: &[HIvl]) -> ([f64; 4], Option<Vec<[f64; 4]>>
     }
     let mut hom_err = [0.0_f64; 4];
     let mut c_err_vec = Vec::with_capacity(c.len());
-    for (hf, hiv) in c.iter().zip(ivls) {
-        let mut pt_err = [0.0_f64; 4];
-        for ((e_slot, pe_slot), (&v, &(lo, hi))) in
-            hom_err.iter_mut().zip(&mut pt_err).zip(hf.iter().zip(hiv))
-        {
-            if !(v.is_finite() && lo.is_finite() && hi.is_finite() && lo <= hi) {
-                *pe_slot = f64::INFINITY;
-                *e_slot = f64::INFINITY;
-            } else if lo != hi || lo != v {
-                let d_lo = sub_up(v, lo).max(0.0);
-                let d_hi = sub_up(hi, v).max(0.0);
-                let d = d_lo.max(d_hi);
-                *pe_slot = d;
-                *e_slot = e_slot.max(d);
-            }
-        }
-        c_err_vec.push(pt_err);
+    for (&hf, &hiv) in c.iter().zip(ivls) {
+        c_err_vec.push(hom_pole_err(hf, hiv, &mut hom_err));
     }
     let c_err_opt = (hom_err != [0.0; 4]).then_some(c_err_vec);
     (hom_err, c_err_opt)
@@ -306,6 +322,7 @@ pub struct Piece {
     /// cut `5e-15` from its pole) never smears across distant poles during `eval_ivl` or
     /// `deriv_bounds_on`.
     pub(crate) c_err: Option<Vec<[f64; 4]>>,
+    cartesian_err: OnceCell<Option<f64>>,
     points: OnceCell<Vec<V3>>,
     bounds: OnceCell<[f64; 6]>,
     cone: OnceCell<Option<Cone>>,
@@ -339,6 +356,7 @@ impl Piece {
             above,
             hom_err: [0.0; 4],
             c_err: None,
+            cartesian_err: OnceCell::new(),
             points: OnceCell::new(),
             bounds: OnceCell::new(),
             cone: OnceCell::new(),
@@ -355,6 +373,10 @@ impl Piece {
     ) -> Piece {
         self.hom_err = hom_err;
         self.c_err = c_err;
+        // These caches depend on the preprocessing enclosures.
+        self.cartesian_err = OnceCell::new();
+        self.bounds = OnceCell::new();
+        self.halves = [OnceCell::new(), OnceCell::new()];
         self
     }
 
@@ -430,9 +452,33 @@ impl Piece {
     /// caused by `self.hom_err` (homogenization / Boehm knot-insertion / de Casteljau
     /// preprocessing rounding). Returns `Some(0.0)` when `self.is_exact_from_patch()`.
     pub(crate) fn hom_cartesian_err(&self) -> Option<f64> {
+        self.hom_cartesian_err_for_unit_box(None)
+    }
+
+    /// `unit_box` is the nominal box of a nonempty control net proved finite
+    /// with all weights exactly one and zero weight error. Its axis extrema
+    /// give the same maxima of |X/W| as the general scan.
+    fn hom_cartesian_err_for_unit_box(&self, unit_box: Option<&[f64; 6]>) -> Option<f64> {
         if self.hom_err == [0.0; 4] {
             return Some(0.0);
         }
+        *self.cartesian_err.get_or_init(|| {
+            if let Some(b) = unit_box {
+                if !self.hom_err.iter().all(|e| e.is_finite() && *e >= 0.0) {
+                    return None;
+                }
+                let p_max = [
+                    b[0].abs().max(b[3].abs()),
+                    b[1].abs().max(b[4].abs()),
+                    b[2].abs().max(b[5].abs()),
+                ];
+                self.cartesian_err_from_extrema(1.0, p_max)
+            } else {
+                self.compute_cartesian_err()
+            }
+        })
+    }
+    fn compute_cartesian_err(&self) -> Option<f64> {
         if !self.hom_err.iter().all(|e| e.is_finite() && *e >= 0.0) {
             return None;
         }
@@ -451,6 +497,10 @@ impl Piece {
         if !(w_min_true > 0.0 && w_min_true.is_finite()) {
             return None;
         }
+        self.cartesian_err_from_extrema(w_min_true, p_max)
+    }
+
+    fn cartesian_err_from_extrema(&self, w_min_true: f64, p_max: V3) -> Option<f64> {
         let mut err = 0.0_f64;
         for (&eh, &pm) in self.hom_err.iter().take(3).zip(&p_max) {
             let num = add_up(eh, mul_up(pm, self.hom_err[3]));
@@ -473,8 +523,36 @@ impl Piece {
     /// outward by `hom_cartesian_err()` so the box holds the authoritative `Patch` piece.
     pub fn bounds(&self) -> &[f64; 6] {
         self.bounds.get_or_init(|| {
-            let mut b = box_of(self.points());
-            if let Some(e) = self.hom_cartesian_err() {
+            let points = self.points();
+            let mut b = box_of(points);
+            // An exact homogeneous net can still round during projection.
+            // A non-extremal rounded projection cannot cross an adjacent
+            // floating-point bound, so direct only potential extrema.
+            let mut finite_unit_net = self.hom_err != [0.0; 4]
+                && self.hom_err[3] == 0.0
+                && self.c.len() == points.len()
+                && !self.c.is_empty();
+            let (lo, hi) = b.split_at_mut(3);
+            for (&h, &point) in self.c.iter().zip(points) {
+                if h[3] == 1.0 {
+                    if finite_unit_net {
+                        finite_unit_net = h.iter().take(3).all(|x| x.is_finite());
+                    }
+                    continue;
+                }
+                finite_unit_net = false;
+                for ((lb, ub), (&x, &projected)) in
+                    lo.iter_mut().zip(hi.iter_mut()).zip(h.iter().zip(&point))
+                {
+                    if projected <= *lb {
+                        *lb = lb.min(div_dn(x, h[3]));
+                    }
+                    if projected >= *ub {
+                        *ub = ub.max(div_up(x, h[3]));
+                    }
+                }
+            }
+            if let Some(e) = self.hom_cartesian_err_for_unit_box(finite_unit_net.then_some(&b)) {
                 if e > 0.0 {
                     for slot in b.iter_mut().take(3) {
                         *slot = sub_dn(*slot, e);
@@ -576,48 +654,52 @@ impl Piece {
             };
             let mut left = vec![[0.0; 4]; self.c.len()];
             let mut right = vec![[0.0; 4]; self.c.len()];
-            let mut left_ivl = vec![[(0.0, 0.0); 4]; self.c.len()];
-            let mut right_ivl = vec![[(0.0, 0.0); 4]; self.c.len()];
-            let in_ivl = hom_ivls_of(&self.c, self.c_err.as_deref(), self.hom_err);
-            let mut work = vec![[0.0; 4]; n + 1];
-            let mut work_ivl = vec![[(0.0, 0.0); 4]; n + 1];
+            let mut left_c_err = vec![[0.0; 4]; self.c.len()];
+            let mut right_c_err = vec![[0.0; 4]; self.c.len()];
+            let mut left_err = [0.0; 4];
+            let mut right_err = [0.0; 4];
+            let mut work = vec![([0.0; 4], [(0.0, 0.0); 4]); n + 1];
+
+            // Each source pole is read once. Walk the paired de Casteljau
+            // triangle, reducing each exposed interval immediately to c_err.
+            let emit = |idx, (h, ivl), net: &mut [H], errors: &mut [H], max_err: &mut H| {
+                if let Some((pole, err)) = net.get_mut(idx).zip(errors.get_mut(idx)) {
+                    *pole = h;
+                    *err = hom_pole_err(h, ivl, max_err);
+                }
+            };
             for j in 0..=m {
-                for (i, (w, wi)) in work.iter_mut().zip(&mut work_ivl).enumerate() {
+                for (i, (w, wi)) in work.iter_mut().enumerate() {
                     let idx = index(i, j);
-                    if let Some(&c) = self.c.get(idx) {
-                        *w = c;
-                    }
-                    if let Some(&iv) = in_ivl.get(idx) {
-                        *wi = iv;
+                    if let Some(&h) = self.c.get(idx) {
+                        *w = h;
+                        *wi = hom_pole_ivl(h, self.ctrl_err(idx));
                     }
                 }
-                halve_into(
-                    &mut work,
-                    |r, w| {
-                        if let Some(x) = left.get_mut(index(r, j)) {
-                            *x = w;
+                for r in 0..=n {
+                    if let Some(&edge) = work.first() {
+                        emit(index(r, j), edge, &mut left, &mut left_c_err, &mut left_err);
+                    }
+                    if let Some(&edge) = work.get(n - r) {
+                        emit(
+                            index(n - r, j),
+                            edge,
+                            &mut right,
+                            &mut right_c_err,
+                            &mut right_err,
+                        );
+                    }
+                    for i in 0..n - r {
+                        if let Some([(a, ai), (b, bi)]) = work.get_mut(i..i + 2) {
+                            for (((x, &y), xi), &yi) in
+                                a.iter_mut().zip(b.iter()).zip(ai).zip(bi.iter())
+                            {
+                                *x = 0.5 * *x + 0.5 * y;
+                                *xi = ivl_half(*xi, yi);
+                            }
                         }
-                    },
-                    |r, w| {
-                        if let Some(x) = right.get_mut(index(r, j)) {
-                            *x = w;
-                        }
-                    },
-                );
-                split_ivl_into_at(
-                    &mut work_ivl,
-                    (0.5, 0.5),
-                    |r, w| {
-                        if let Some(x) = left_ivl.get_mut(index(r, j)) {
-                            *x = w;
-                        }
-                    },
-                    |r, w| {
-                        if let Some(x) = right_ivl.get_mut(index(r, j)) {
-                            *x = w;
-                        }
-                    },
-                );
+                    }
+                }
             }
             let (u0, u1, v0, v1) = (self.u0, self.u1, self.v0, self.v1);
             // The low half always has the high half above it.
@@ -625,8 +707,8 @@ impl Piece {
             if let Some(a) = low_above.get_mut(dir) {
                 *a = true;
             }
-            let (left_err, left_c_err) = err_from_hom_ivls(&left, &left_ivl);
-            let (right_err, right_c_err) = err_from_hom_ivls(&right, &right_ivl);
+            let left_c_err = (left_err != [0.0; 4]).then_some(left_c_err);
+            let right_c_err = (right_err != [0.0; 4]).then_some(right_c_err);
             let halves = if dir == 0 {
                 let um = (u0 + u1) / 2.0;
                 [
@@ -862,28 +944,8 @@ impl Piece {
 
     /// Outward interval bounds on `∂P/∂s` and `∂P/∂t` over `[0, 1]^2`.
     pub fn deriv_bounds(&self) -> (Bounds3, Bounds3) {
-        if self.hom_err != [0.0; 4] {
-            return self.deriv_bounds_on(0.0, 1.0, 0.0, 1.0).unwrap_or((
-                [(f64::NEG_INFINITY, f64::INFINITY); 3],
-                [(f64::NEG_INFINITY, f64::INFINITY); 3],
-            ));
-        }
-        let w0 = self.c.first().map_or(1.0, |h| h[3]);
-        let rational = self.c.iter().any(|h| h[3] != w0);
-        let (w_min, w_max) = self.c.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), h| {
-            (lo.min(h[3]), hi.max(h[3]))
-        });
-        let bound = |dir: usize| {
-            let deg = if dir == 0 { self.du } else { self.dv } as f64;
-            if rational {
-                let (nums, num_err) = derivative_numerator_with_err(self, dir);
-                scaled_rational_bounds(&nums, num_err, deg, w_min, w_max)
-            } else {
-                let pairs = hom_differences(self, dir);
-                scaled_const_weight_bounds(&pairs, deg, w0)
-            }
-        };
-        (bound(0), bound(1))
+        self.deriv_bounds_on(0.0, 1.0, 0.0, 1.0)
+            .unwrap_or((UNBOUNDED_DERIVATIVE, UNBOUNDED_DERIVATIVE))
     }
 
     /// Exact outward-rounded interval evaluation of `P(s, t)` via de Casteljau
@@ -1692,183 +1754,23 @@ fn hull_ivl3(net: &[[(f64, f64); 3]]) -> Option<Bounds3> {
     Some(out)
 }
 
-/// Exact-before-division outward bounds for equal-weight homogeneous differences `(b - a) * deg / w0`.
-/// Avoids non-injective `project(b) - project(a)` collapse when `w0 != 1` (e.g. `w0 = 3`,
-/// `1.515625 / 3 == next_up(1.515625) / 3`).
-fn scaled_const_weight_bounds(pairs: &[(H, H)], deg: f64, w0: f64) -> [(f64, f64); 3] {
-    if pairs.is_empty() {
+const UNBOUNDED_DERIVATIVE: Bounds3 = [(f64::NEG_INFINITY, f64::INFINITY); 3];
+
+/// Outward interval bounds on the first derivative of a rational Bézier curve.
+/// Reuse the directed tensor-product proof with degree zero in the other axis.
+pub fn curve_deriv_bounds(c: &[H]) -> Bounds3 {
+    let Some(degree) = c.len().checked_sub(1) else {
+        return UNBOUNDED_DERIVATIVE;
+    };
+    if degree == 0 {
         return [(0.0, 0.0); 3];
     }
-    if !(w0.is_finite() && w0 > 0.0 && deg.is_finite() && deg >= 0.0) {
-        return [(f64::NEG_INFINITY, f64::INFINITY); 3];
+    if degree > MAX_DEGREE {
+        return UNBOUNDED_DERIVATIVE;
     }
-    let mut out = [(f64::INFINITY, f64::NEG_INFINITY); 3];
-    for &(a, b) in pairs {
-        for ((slot, &ak), &bk) in out.iter_mut().zip(a.iter().take(3)).zip(b.iter().take(3)) {
-            if !(ak.is_finite() && bk.is_finite()) {
-                return [(f64::NEG_INFINITY, f64::INFINITY); 3];
-            }
-            let dh = bk - ak;
-            // By Sterbenz's Lemma, `bk - ak` is exact when `ak` and `bk` share sign and
-            // lie within a factor of 2 (including `ak == bk` and adjacent floats).
-            let sterbenz = ak == bk
-                || (ak > 0.0 && bk > 0.0 && 0.5 * ak <= bk && bk <= 2.0 * ak)
-                || (ak < 0.0 && bk < 0.0 && 2.0 * ak <= bk && bk <= 0.5 * ak);
-            let e_sub = if sterbenz {
-                0.0
-            } else {
-                2.0 * f64::EPSILON * (ak.abs() + bk.abs())
-            };
-            let q = dh / w0;
-            let val = deg * q;
-            let pad = if dh == 0.0 && e_sub == 0.0 {
-                0.0
-            } else {
-                let e_sub_div = if e_sub == 0.0 {
-                    0.0
-                } else {
-                    let r = e_sub / w0;
-                    if r == 0.0 {
-                        f64::MIN_POSITIVE
-                    } else {
-                        r * (1.0 + 4.0 * f64::EPSILON)
-                    }
-                };
-                let e_div = if dh != 0.0 && q == 0.0 {
-                    f64::MIN_POSITIVE
-                } else {
-                    4.0 * f64::EPSILON * q.abs()
-                };
-                let e_q = e_sub_div + e_div;
-                deg * e_q + 16.0 * f64::EPSILON * val.abs() + f64::MIN_POSITIVE
-            };
-            slot.0 = slot.0.min(val - pad);
-            slot.1 = slot.1.max(val + pad);
-        }
-    }
-    out
-}
-
-fn scaled_rational_bounds(
-    nums: &[V3],
-    num_err: V3,
-    deg: f64,
-    w_min: f64,
-    w_max: f64,
-) -> [(f64, f64); 3] {
-    if nums.is_empty() || !(w_min > 0.0) {
-        return [(f64::NEG_INFINITY, f64::INFINITY); 3];
-    }
-    let (w2_lo, w2_hi) = (w_min * w_min, w_max * w_max);
-    if !(w2_lo > 0.0 && w2_hi.is_finite()) {
-        return [(f64::NEG_INFINITY, f64::INFINITY); 3];
-    }
-    let mut out = [(f64::INFINITY, f64::NEG_INFINITY); 3];
-    for v in nums {
-        for ((slot, &vk), &ek) in out.iter_mut().zip(v).zip(&num_err) {
-            let val_lo = deg * (vk - ek);
-            let val_hi = deg * (vk + ek);
-            slot.0 = slot.0.min(val_lo);
-            slot.1 = slot.1.max(val_hi);
-        }
-    }
-    for slot in &mut out {
-        let lo = if slot.0 >= 0.0 {
-            slot.0 / w2_hi
-        } else {
-            slot.0 / w2_lo
-        };
-        let hi = if slot.1 >= 0.0 {
-            slot.1 / w2_lo
-        } else {
-            slot.1 / w2_hi
-        };
-        let pad = 64.0 * f64::EPSILON * lo.abs().max(hi.abs())
-            + if slot.0 != 0.0 || slot.1 != 0.0 {
-                f64::MIN_POSITIVE
-            } else {
-                0.0
-            };
-        *slot = (lo - pad, hi + pad);
-    }
-    out
-}
-
-/// Outward interval bounds on the first derivative `E'(t)` of a rational Bézier
-/// curve `c` over `[0, 1]`.
-pub fn curve_deriv_bounds(c: &[H]) -> [(f64, f64); 3] {
-    let n = c.len().saturating_sub(1);
-    if n == 0 {
-        return [(0.0, 0.0); 3];
-    }
-    let w0 = c.first().map_or(1.0, |h| h[3]);
-    let rational = c.iter().any(|h| h[3] != w0);
-    if !rational {
-        let pairs: Vec<(H, H)> = c
-            .windows(2)
-            .filter_map(|w| match w {
-                [a, b] => Some((*a, *b)),
-                _ => None,
-            })
-            .collect();
-        return scaled_const_weight_bounds(&pairs, n as f64, w0);
-    }
-    let origin = c.first().map_or([0.0; 3], |&h| project(h));
-    let mut shift_err = [0.0_f64; 3];
-    let shifted: Vec<H> = c
-        .iter()
-        .map(|&h| {
-            let mut out_h = [0.0; 4];
-            out_h[3] = h[3];
-            for (((&ok, &hk), out_k), se) in origin
-                .iter()
-                .zip(h.iter().take(3))
-                .zip(out_h.iter_mut().take(3))
-                .zip(&mut shift_err)
-            {
-                let ow = ok * h[3];
-                *out_k = hk - ow;
-                let e = 4.0 * f64::EPSILON * (hk.abs() + ow.abs());
-                *se = se.max(e);
-            }
-            out_h
-        })
-        .collect();
-    let (w_min, w_max) = shifted
-        .iter()
-        .fold((f64::INFINITY, 0.0_f64), |(lo, hi), h| {
-            (lo.min(h[3]), hi.max(h[3]))
-        });
-    let k_deg = n - 1;
-    let out_deg = n + k_deg;
-    let mut nums = vec![[0.0; 3]; out_deg + 1];
-    let mut num_err = [0.0_f64; 3];
-    for (i, &hi) in shifted.iter().enumerate() {
-        for (k, pair) in shifted.windows(2).enumerate() {
-            let [a, b] = pair else {
-                continue;
-            };
-            let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]];
-            let alpha = binomial(n, i) * binomial(k_deg, k) / binomial(out_deg, i + k);
-            if let Some(o) = nums.get_mut(i + k) {
-                for (((om, &dm), &hm), (ne, &se)) in o
-                    .iter_mut()
-                    .zip(d.iter().take(3))
-                    .zip(hi.iter().take(3))
-                    .zip(num_err.iter_mut().zip(&shift_err))
-                {
-                    let t1 = hi[3] * dm;
-                    let t2 = d[3] * hm;
-                    *om += alpha * (t1 - t2);
-                    *ne += alpha
-                        * (2.0 * hi[3].abs() * se
-                            + d[3].abs() * se
-                            + 8.0 * f64::EPSILON * (t1.abs() + t2.abs()));
-                }
-            }
-        }
-    }
-    scaled_rational_bounds(&nums, num_err, n as f64, w_min, w_max)
+    Piece::new(0, 0.0, 1.0, 0.0, 1.0, degree, 0, c.to_vec(), [false; 2])
+        .deriv_bounds()
+        .0
 }
 
 /// [min x, min y, min z, max x, max y, max z] of the points.
@@ -1922,40 +1824,11 @@ fn differences(piece: &Piece, dir: usize) -> Vec<V3> {
     out
 }
 
-/// Adjacent homogeneous pole pairs along u (`dir == 0`) or v (`dir == 1`).
-fn hom_differences(piece: &Piece, dir: usize) -> Vec<(H, H)> {
-    let rows = piece.c.chunks(piece.dv + 1);
-    let mut out = Vec::new();
-    if dir == 0 {
-        for (r0, r1) in rows.clone().zip(rows.skip(1)) {
-            for (&x, &y) in r0.iter().zip(r1) {
-                out.push((x, y));
-            }
-        }
-    } else {
-        for row in rows {
-            for w in row.windows(2) {
-                if let [x, y] = w {
-                    out.push((*x, *y));
-                }
-            }
-        }
-    }
-    out
-}
-
-/// A rational piece's `w H' - w' H` along u (dir 0) or v (dir 1) plus an outward
-/// rounding error bound on every numerator component.
-fn derivative_numerator_with_err(piece: &Piece, dir: usize) -> (Vec<V3>, V3) {
+/// A rational piece's `w H' - w' H` along u (dir 0) or v (dir 1)
+/// as nominal Bernstein coefficients for the normal-cone heuristic.
+fn derivative_numerator(piece: &Piece, dir: usize) -> Vec<V3> {
     let (du, dv) = (piece.du, piece.dv);
     let origin = piece.c.first().map_or([0.0; 3], |&h| project(h));
-    let mut shift_err = [0.0_f64; 3];
-    for raw in &piece.c {
-        for ((&ok, &rk), se) in origin.iter().zip(raw.iter().take(3)).zip(&mut shift_err) {
-            let ow = ok * raw[3];
-            *se = se.max(4.0 * f64::EPSILON * (rk.abs() + ow.abs()));
-        }
-    }
     let h = |i: usize, j: usize| {
         let raw = piece
             .c
@@ -1984,7 +1857,6 @@ fn derivative_numerator_with_err(piece: &Piece, dir: usize) -> (Vec<V3>, V3) {
     };
     let (nu, nv) = (du + ku, dv + kv);
     let mut out = vec![[0.0; 3]; (nu + 1) * (nv + 1)];
-    let mut num_err = [0.0_f64; 3];
     for i in 0..=du {
         for j in 0..=dv {
             let hij = h(i, j);
@@ -1994,32 +1866,19 @@ fn derivative_numerator_with_err(piece: &Piece, dir: usize) -> (Vec<V3>, V3) {
                     let alpha = (binomial(du, i) * binomial(ku, k) / binomial(nu, i + k))
                         * (binomial(dv, j) * binomial(kv, l) / binomial(nv, j + l));
                     if let Some(o) = out.get_mut((i + k) * (nv + 1) + j + l) {
-                        for (((om, &dm), &hm), (ne, &se)) in o
-                            .iter_mut()
-                            .zip(dkl.iter().take(3))
-                            .zip(hij.iter().take(3))
-                            .zip(num_err.iter_mut().zip(&shift_err))
+                        for ((om, &dm), &hm) in
+                            o.iter_mut().zip(dkl.iter().take(3)).zip(hij.iter().take(3))
                         {
                             let t1 = hij[3] * dm;
                             let t2 = dkl[3] * hm;
                             *om += alpha * (t1 - t2);
-                            *ne += alpha
-                                * (2.0 * hij[3].abs() * se
-                                    + dkl[3].abs() * se
-                                    + 8.0 * f64::EPSILON * (t1.abs() + t2.abs()));
                         }
                     }
                 }
             }
         }
     }
-    (out, num_err)
-}
-
-/// A rational piece's w H' - w' H along u (dir 0) or v (dir 1), as Bernstein
-/// coefficients: a positive multiple of Su or Sv everywhere.
-fn derivative_numerator(piece: &Piece, dir: usize) -> Vec<V3> {
-    derivative_numerator_with_err(piece, dir).0
+    out
 }
 
 /// A rational Bézier curve (homogeneous points) at t: point and derivative.
@@ -2238,6 +2097,232 @@ mod tests {
             "Piece::deriv_bounds missed true derivative {true_deriv:e}: {:?}",
             du_b[0]
         );
+    }
+
+    #[test]
+    fn nominal_unit_box_reuses_the_identical_cartesian_error_bound() {
+        let eta = f64::from_bits(1);
+        let e = det::powi(2.0, -46);
+        for (weight, weight_err, far) in [
+            (1.0, 0.0, 2.0),
+            (1.0, 0.0, eta),
+            (1.0, 0.0, f64::MAX),
+            (1.0, 0.0, f64::NAN),
+            (1.0, e, 2.0),
+            (1.5, 0.0, 2.0),
+        ] {
+            let piece = Piece::new(
+                0,
+                0.0,
+                1.0,
+                0.0,
+                1.0,
+                1,
+                1,
+                vec![
+                    [-far, eta, -0.0, 1.0],
+                    [eta, 0.5, 0.25, 1.0],
+                    [0.4, -3.0, 1.0, weight],
+                    [0.25, -0.0, -eta, 1.0],
+                ],
+                [false; 2],
+            )
+            .with_hom_errs([e, eta, 0.0, weight_err], None);
+            let by_scan = piece.clone_shallow();
+            let err = by_scan.hom_cartesian_err();
+            let first_box = piece.bounds().map(f64::to_bits);
+            assert_eq!(piece.cartesian_err.get(), Some(&err));
+            assert_eq!(first_box, by_scan.bounds().map(f64::to_bits));
+        }
+    }
+
+    #[test]
+    fn fused_halves_are_bitwise_identical_to_the_two_pass_split() {
+        // Reconstruct the previous implementation without the fused traversal.
+        let legacy = |piece: &Piece, dir| {
+            let (n, m) = if dir == 0 {
+                (piece.du, piece.dv)
+            } else {
+                (piece.dv, piece.du)
+            };
+            let idx = |i, j| {
+                if dir == 0 {
+                    i * (piece.dv + 1) + j
+                } else {
+                    j * (piece.dv + 1) + i
+                }
+            };
+            let mut l = vec![[0.0; 4]; piece.c.len()];
+            let mut r = l.clone();
+            let mut li = vec![[(0.0, 0.0); 4]; piece.c.len()];
+            let mut ri = li.clone();
+            let ivls = hom_ivls_of(&piece.c, piece.c_err.as_deref(), piece.hom_err);
+            for j in 0..=m {
+                let mut w: Vec<H> = (0..=n).map(|i| piece.c[idx(i, j)]).collect();
+                let mut wi: Vec<HIvl> = (0..=n).map(|i| ivls[idx(i, j)]).collect();
+                halve_into(&mut w, |i, h| l[idx(i, j)] = h, |i, h| r[idx(i, j)] = h);
+                split_ivl_into_at(
+                    &mut wi,
+                    (0.5, 0.5),
+                    |i, h| li[idx(i, j)] = h,
+                    |i, h| ri[idx(i, j)] = h,
+                );
+            }
+            let le = err_from_hom_ivls(&l, &li);
+            let re = err_from_hom_ivls(&r, &ri);
+            [(l, le), (r, re)]
+        };
+
+        let eta = f64::from_bits(1);
+        let max = f64::MAX;
+        let coords = [
+            0.0,
+            -0.0,
+            eta,
+            -eta,
+            5.0 * eta,
+            -7.0 * eta,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            0.625,
+            -3.125,
+            max,
+            max * 0.75,
+            -max,
+            -max * 0.75,
+        ];
+        let weights = [eta, f64::MIN_POSITIVE, 0.125, 1.0, 1.5, 2.0];
+        for (du, dv) in [(1, 1), (2, 3), (4, 2), (MAX_DEGREE, 2)] {
+            let n = (du + 1) * (dv + 1);
+            for phase in 0..coords.len() {
+                let c: Vec<H> = (0..n)
+                    .map(|i| {
+                        [
+                            coords[(phase + i) % coords.len()],
+                            coords[(phase + 3 * i + 1) % coords.len()],
+                            coords[(phase + 7 * i + 2) % coords.len()],
+                            weights[(phase + i) % weights.len()],
+                        ]
+                    })
+                    .collect();
+                let e = [eta, det::powi(2.0, -54), f64::MIN_POSITIVE, 0.0];
+                let local = (0..n)
+                    .map(|i| if (i + phase) % 3 == 0 { e } else { [0.0; 4] })
+                    .collect();
+                let piece = Piece::new(0, 0.0, 1.0, 0.0, 1.0, du, dv, c, [false; 2]);
+                let piece = match phase % 3 {
+                    0 => piece,
+                    1 => piece.with_hom_errs(e, None),
+                    _ => piece.with_hom_errs(e, Some(local)),
+                };
+                for dir in 0..2 {
+                    for (child, (ctrl, err)) in piece.halves(dir).iter().zip(legacy(&piece, dir)) {
+                        assert_eq!(child.c.len(), ctrl.len());
+                        for (&a, b) in child.c.iter().zip(ctrl) {
+                            assert_eq!(
+                                a.map(f64::to_bits),
+                                b.map(f64::to_bits),
+                                "dir={dir} phase={phase}"
+                            );
+                        }
+                        assert_eq!(
+                            (child.hom_err, child.c_err.as_ref()),
+                            (err.0, err.1.as_ref())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_cartesian_error_and_derived_bounds_invalidate_on_new_enclosures() {
+        let e = det::powi(2.0, -40);
+        let piece = Piece::new(
+            0,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            1,
+            1,
+            vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+            ],
+            [false; 2],
+        )
+        .with_hom_errs([e, 0.0, 0.0, 0.0], None);
+        let prev = piece.hom_cartesian_err().unwrap();
+        let low = piece.bounds()[0];
+        let half_err = piece.halves(0)[0].hom_err[0];
+
+        let piece = piece.with_hom_errs([4.0 * e, 0.0, 0.0, 0.0], None);
+        assert!(piece.hom_cartesian_err().unwrap() > prev);
+        assert!(piece.bounds()[0] < low);
+        assert!(piece.halves(0)[0].hom_err[0] > half_err);
+    }
+
+    #[test]
+    fn astra_rational_derivative_bounds_survive_small_homogeneous_scale() {
+        // The represented edge is x(s) = 2^-31 s/(1+s) for both scales.
+        // At 2^-530 the old W ΔX and ΔW X rounded to zero, but W² did not.
+        let dx = det::powi(2.0, -31);
+        for w in [1.0, det::powi(2.0, -530)] {
+            let h0 = [0.0, 0.0, 0.0, w];
+            let h1 = [dx * w, 0.0, 0.0, 2.0 * w];
+            // Exercise the public Cartesian-pole extraction path as well.
+            let patch = crate::patches::Patch {
+                u_degree: 1,
+                v_degree: 1,
+                u_count: 2,
+                v_count: 2,
+                poles: vec![
+                    [0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [dx / 2.0, 0.0, 0.0],
+                    [dx / 2.0, 1.0, 0.0],
+                ],
+                weights: Some(vec![w, w, 2.0 * w, 2.0 * w]),
+                u_knots: vec![0.0, 0.0, 1.0, 1.0],
+                v_knots: vec![0.0, 0.0, 1.0, 1.0],
+                analytic: None,
+            };
+            let pieces = patch.bezier_pieces(0).unwrap();
+            let piece = &pieces[0];
+            assert!(piece.is_exact_from_patch());
+            for (lo, hi) in [curve_deriv_bounds(&[h0, h1])[0], piece.deriv_bounds().0[0]] {
+                assert!(lo.is_finite() && hi.is_finite());
+                assert!(lo <= dx / 4.0 && dx <= hi, "bounds: [{lo}, {hi}]");
+            }
+        }
+    }
+
+    #[test]
+    fn astra_exact_half_net_has_outward_cartesian_hull() {
+        // The left half has endpoint X/W = 1/(3/2), which rounds down.
+        let piece = Piece::new(
+            0,
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            1,
+            1,
+            vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0, 2.0],
+                [2.0, 2.0, 0.0, 2.0],
+            ],
+            [false; 2],
+        );
+        let half = &piece.halves(0)[0];
+        assert!(half.is_exact_from_patch());
+        assert_eq!(half.bounds()[3], next_up_1ulp(2.0 / 3.0));
+        assert_eq!(half.bounds()[0], 0.0);
     }
 
     /// translated unit-weight bilinear patch `P(s, t) = (2^40 + 1.5s, 16t, 0)`
