@@ -220,7 +220,7 @@ fn rotate_y_quarter(mut patch: Patch) -> Patch {
 #[test]
 fn raw_rational_sphere_equator_enclosures_keep_a_narrow_strip_and_exclude_a_gap() {
     let h = 1.5 + f64::EPSILON;
-    let delta = 2f64.powi(-28);
+    let delta = 1.0 / 268_435_456.0;
     for rotated in [false, true] {
         let mut sphere = nurbs_sphere([0.0, 0.0, h], 1.0);
         if rotated {
@@ -255,7 +255,7 @@ fn raw_rational_sphere_equator_enclosures_keep_a_narrow_strip_and_exclude_a_gap(
 #[test]
 fn raw_rational_torus_top_quarter_encloses_tangent_rim_and_separates_offset() {
     let h = 1.5 + f64::EPSILON;
-    let delta = 2f64.powi(-28);
+    let delta = 1.0 / 268_435_456.0;
     for rotated in [false, true] {
         let mut torus = nurbs_torus_top_quarter(h);
         if rotated {
