@@ -28,8 +28,10 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
 mod algebraic;
+pub mod bernstein_events;
 mod coincide;
 mod densify;
+pub mod ellipse_events;
 pub mod field;
 pub mod geom3;
 pub mod intersect;
