@@ -35,8 +35,8 @@
 //! ([`RunOutSection::PastSide`] ending at the far edge), or with the far edge rolled past, is
 //! trimmed at its crease with the floor's plane carried on under the step.
 //!
-//! [`plan_to_square_ends`] plans a convex round that stops at the planes its edge ends on, where a
-//! face in such a plane covers only part of the round's end: a slab on part of a block's top.
+//! [`plan_to_square_ends`] plans a convex round or chamfer that stops at the planes its edge
+//! ends on, where a face in such a plane covers only part of the end.
 //!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
@@ -3250,20 +3250,20 @@ pub fn plan_chamfer_cut(
     Ok(Some(plans))
 }
 
-/// The run-outs of rounds of radius `each` on convex `edges` that end on planes square to them,
-/// for a round whose end no single face covers; `None` where that is not the case.
+/// The run-outs of convex rounds or chamfers ending on planes square to their edges,
+/// where no single face covers a whole end. Returns `None` otherwise.
 ///
 /// A slab that stands on part of a block's top meets the block's upright edge at a corner. A
 /// round of that edge wider than the slab's reach past the corner ends partly under the slab and
 /// partly on the block's top, which lies in the same plane and faces the other way. The blend
-/// executives end a round on one face and fail there. The round itself is plain: between its
-/// ends' planes it takes off the part's material within its section, and nothing past them. So
-/// the prism runs from one end of the edge to the other and no further.
+/// executives can also fail to sew a chamfer's short end cap just past a step.
+/// Both blends take only the material within their section between the two end planes.
+/// The prism runs from one end of the edge to the other and no further.
 ///
 /// A plan is made only where every edge is straight between flat faces and convex
 /// ([`flat_wedge`]), each face at its ends that is not its own is flat and square to it,
-/// at one end at least such faces miss a contact point of the round ([`ends_square`]), nothing
-/// else of the part meets the round's band on the edge's own faces ([`band_is_whole`]), and no
+/// at one end at least such faces miss a contact point of the blend ([`ends_square`]), nothing
+/// else of the part meets the blend's band on the edge's own faces ([`band_is_whole`]), and no
 /// two edges' sections come near each other (as [`plan`]).
 ///
 /// # Errors
@@ -3272,6 +3272,7 @@ pub fn plan_to_square_ends(
     k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
+    kind: RunOutKind,
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
     if edges.len() != each.len() || edges.is_empty() {
@@ -3295,7 +3296,7 @@ pub fn plan_to_square_ends(
         if w.concave {
             return Ok(None);
         }
-        let Some(mut p) = one(&w, RunOutKind::Round, r, size, tolerance) else {
+        let Some(mut p) = one(&w, kind, r, size, tolerance) else {
             return Ok(None);
         };
         // faces so nearly level that the round leaves the edge where it is, to the zone tolerance

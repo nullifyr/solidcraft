@@ -5976,10 +5976,16 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {}
             }
-            // (not upstream) a convex round that ends partly under a face and partly past that
-            // face's side, on one in the same plane (a slab on part of a block's top): the round
-            // stops at that plane. The executives end a round on one face
-            if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
+            // A blend can stop at a square end even when a step covers only part
+            // of its section. A very short rail past the step can leave too little
+            // room to sew the separate end cap.
+            let missed_end = kind == Blend::Chamfer
+                && corners == Corners::Filled
+                && matches!(refused, Error::BlendFailed { .. });
+            if (kind == Blend::Round || missed_end)
+                && in_turn == InTurn::No
+                && !any_swept(turn, edge_turns)
+            {
                 let note = crate::session::note();
                 let failed = crate::session::failed_so_far();
                 match crate::attempts::run_opt("ops.blend.square_ends", || {
@@ -10689,10 +10695,7 @@ fn blend_running_out(
                 plan_past_swallowed_strips(k, b, &picked, kind, each)?
             }
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
-            RunOutPlan::SquareEnds => match kind {
-                RunOutKind::Round => plan_to_square_ends(k, b, &picked, each)?,
-                RunOutKind::Chamfer => None,
-            },
+            RunOutPlan::SquareEnds => plan_to_square_ends(k, b, &picked, kind, each)?,
             RunOutPlan::ChamferCut { meeting } => match kind {
                 RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each, meeting)?,
                 RunOutKind::Round => None,
@@ -11278,8 +11281,8 @@ enum RunOutPlan {
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
     Refused,
-    /// After the executives refused: convex rounds that stop at the planes square to their edges'
-    /// ends, where the faces there cover only part of a round's end
+    /// After the executives refused: convex blends that stop at the planes square to their edges'
+    /// ends, where the faces there cover only part of a blend's end
     /// ([`solidcore::blend::run_out::plan_to_square_ends`]).
     SquareEnds,
     /// After the executives refused: convex rounds wider than a face beside them whose far

@@ -24,6 +24,22 @@ fn chamfer_error(s: &Session) -> Option<String> {
     s.model.results.iter().find(|r| r.name == "Chamfer1").and_then(|r| r.error.clone())
 }
 
+/// The step bounds the end of the edge. The chamfer removes its triangle along
+/// the whole edge even when its top rail reaches just beyond the step.
+#[test]
+fn a_chamfer_just_past_the_step_at_its_end_builds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [11.526, 0], [11.526, 0.8], [18.197, 0.8], [18.197, 21.282], [0, 21.282], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 14.177, "operation": "new", "body_name": "A"}));
+    let d = 0.8001134611573959;
+    run(&mut s, "solid.chamfer", json!({"body": "A", "edges": [[5.763, 0, 14.177]], "distance": d}));
+    let want = (18.197 * 21.282 - (18.197 - 11.526) * 0.8) * 14.177 - 11.526 * d * d * 0.5;
+    let v = volume(&mut s);
+    assert!((v - want).abs() < 1e-6, "{v}, want {want}");
+}
+
 #[test]
 fn chamfer_and_fillet_explain_how_to_blend_an_open_rim() {
     let mut s = Session::default();

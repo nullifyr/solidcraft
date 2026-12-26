@@ -5287,6 +5287,66 @@ fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contrac
     }
 }
 
+/// Past the step, the end plane bounds a triangle on the other side of the
+/// step's upright. The chamfer still removes only the selected edge's prism.
+#[test]
+fn a_chamfer_just_past_the_step_at_its_end_builds() {
+    all_fixes();
+    let step = 0.8;
+    let points = [
+        [0.0, 0.0],
+        [11.526, 0.0],
+        [11.526, step],
+        [18.197, step],
+        [18.197, 21.282],
+        [0.0, 21.282],
+        [0.0, 0.0],
+    ];
+    let profile: Vec<_> = points
+        .windows(2)
+        .map(|p| Curve::Line {
+            start: [p[0][0], p[0][1], 0.0],
+            end: [p[1][0], p[1][1], 0.0],
+        })
+        .collect();
+    let plate = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        14.177,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let before = (18.197 * 21.282 - (18.197 - 11.526) * step) * 14.177;
+    let edge = edge_at(&plate, [5.763, 0.0, 14.177]);
+    // Cover a rail within tolerance, a separate short cap, and a full run past the step.
+    for d in [
+        0.8,
+        0.800001,
+        0.80001,
+        0.80003,
+        0.80005,
+        0.80006,
+        0.80008,
+        0.8001134611573959,
+        0.8004,
+        0.801,
+        0.81,
+        4.0,
+    ] {
+        let body = plate.copy().unwrap();
+        let made = blend(&body, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert_eq!(made.dropped, [false]);
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{d}: {check}");
+        let want = before - 11.526 * d * d * 0.5;
+        let got = volume(&body);
+        assert!((got - want).abs() < 1e-8, "{d}: {got}, want {want}");
+    }
+}
+
 /// A chamfer deeper than the flat face its edge ends on runs on past that face's far edge into
 /// the curved wall the face turns into tangentially, until it leaves the part: no wall is left
 /// standing where the edge ends. The part is half a ring (radii 6 and 11, 12 high, x <= 0) with

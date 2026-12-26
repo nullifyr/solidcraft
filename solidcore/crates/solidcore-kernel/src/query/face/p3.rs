@@ -4665,6 +4665,18 @@ pub fn sector_classify_curve_on(
             && !turns_at(k, cp_curve, curve_param)?
             && !turns_at(k, &eu1_curve, eu1_in.param)?
             && !turns_at(k, &eu2_curve, eu2_in.param)?;
+        // At a corner between distinct edges a curve leaving along the face
+        // normal has no direction in the sector. Reading its zero projection
+        // as zero angle with the first edge attaches a short chamfer edge to
+        // the step's upright wall. A single edge (including both uses of a
+        // seam) has no such corner and keeps its edge classification.
+        let [_, tangent] = curve_pv;
+        if at_crossing
+            && edge1 != edge2
+            && tangent.is_parallel_to(bin1_eval.face_normal, crate::math::EFF_ZERO_DEG)
+        {
+            return Ok(res);
+        }
         if (count == 0 && !at_crossing)
             || ang_eu1_eu2 < ten_deg
             || ang_eu1_curve < ten_deg
@@ -6829,6 +6841,20 @@ mod tests {
             uv_space_okay: true,
         };
         sector_classify_curve_on(&k, &mut b, f, &input).unwrap()
+    }
+
+    /// A segment normal to the square meets it only at the vertex. Its zero
+    /// projection must not put it on either boundary of the corner.
+    #[test]
+    fn a_curve_normal_to_the_face_is_outside_its_vertex_sector() {
+        for z in [-1e-4, 1e-4] {
+            let curve = Curve::from(Line::from_points(
+                Point3::new(1.0, 0.0, 0.0),
+                Point3::new(1.0, 0.0, z),
+                3,
+            ));
+            assert!(!classify(&curve).inside);
+        }
     }
 
     /// #29866: a curve with a corner at the crossing has two directions there, and the span

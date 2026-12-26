@@ -1248,13 +1248,14 @@ floor, turned a whole turn about the axis and cut from the part (`blend::rim_run
 face is a turn of the section's pieces (a torus, a cone, the floor), so the result is exact. Test:
 `blend_room.rs` `a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`.
 
-A convex round along a straight edge between planes can end on a plane that no single face covers:
-under a slab that stands on part of a block's top, the slab's underside covers one part of the end
-and the block's top the other, in the same plane and facing the other way. Where the executives,
-which end a round on one face, refuse it, the round takes off the part's material within its section
-between the planes at its edge's ends (`blend::run_out::plan_to_square_ends`). Every face at the
-ends is square to the edge, and nothing else of the part meets the round's band. Test:
-`blend_room.rs` `a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it`.
+A convex round or chamfer along a straight edge between planes can end on a plane that no single
+face covers. Under a slab that stands on part of a block's top, the slab's underside covers one
+part of a round's end and the block's top the other, in the same plane and facing the other way.
+A chamfer just past a step can leave an end cap too short to sew. Where the executives fail,
+the blend takes off the material within its section between the planes at the edge's ends
+(`blend::run_out::plan_to_square_ends`). Every end face is square to the edge, and nothing else
+of the part meets the blend's band. See `a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it`
+in `blend_room.rs` and `a_chamfer_just_past_the_step_at_its_end_builds` in `blend.rs`.
 
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
