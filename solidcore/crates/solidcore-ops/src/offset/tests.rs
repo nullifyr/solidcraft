@@ -22004,9 +22004,7 @@ fn one_sided_thicken_of_planar_rectangle_with_from_points_edges() {
             ] {
                 let body = rectangle(ctor);
                 thicken(&body, thickness, symmetric).unwrap_or_else(|e| {
-                    panic!(
-                        "{name} (fixes={fixes_on}): thicken({thickness}, {symmetric}) failed: {e:?}"
-                    )
+                    panic!("{name} (fixes={fixes_on}): thicken({thickness}, {symmetric}) failed: {e:?}")
                 });
                 assert!(
                     body.is_manifold_solid().unwrap(),
