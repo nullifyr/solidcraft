@@ -4267,7 +4267,7 @@ fn two_large_rounds_saved_by_0_72_0_says_it_came_out_differently() {
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
     let saved = volume(&mut opened);
-    assert!(rel(saved, 1018.033_95) < 1e-5, "shown as 0.72.0 saved it: {saved}");
+    assert!(rel(saved, 1_018.033_95) < 1e-5, "shown as 0.72.0 saved it: {saved}");
     assert!(opened.rechecking(), "the saved rounds must be rechecked");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
