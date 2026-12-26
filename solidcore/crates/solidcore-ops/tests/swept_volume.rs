@@ -302,6 +302,139 @@ fn a_square_bar_on_its_edge_swung() {
     );
 }
 
+fn hexagonal_prism(scale: f64) -> Body {
+    let points = [
+        [20.1937, 3.3859, 0.0],
+        [18.1937, 6.850_001_615, 0.0],
+        [14.1937, 6.850_001_615, 0.0],
+        [12.1937, 3.3859, 0.0],
+        [14.1937, -0.078_201_615, 0.0],
+        [18.1937, -0.078_201_615, 0.0],
+    ];
+    let section = polygon(&points.map(|p| p.map(|x| x * scale)));
+    let tool = extrude(
+        &section,
+        [0.0, 0.0, 1.0],
+        8.5551 * scale,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    Body::from_record(&tool.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+fn check_hexagon_turn(
+    tool: &Body,
+    point: [f64; 3],
+    axis: [f64; 3],
+    angle: f64,
+    expected: f64,
+) -> f64 {
+    let motion = Motion::Turn {
+        point,
+        axis: solidcore_ops::unit_direction(axis).unwrap(),
+        angle: degrees(angle),
+    };
+    let swept = swept_volume(tool, &motion).unwrap_or_else(|e| panic!("{motion:?}: {e:?}"));
+    let report = swept.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{motion:?}: {report:?}");
+    let volume = swept.volume(1e-10).unwrap();
+    eprintln!("{motion:?}: {volume} (expected {expected})");
+    assert!(
+        (volume - expected).abs() < 1e-8 * expected,
+        "{motion:?}: {volume}"
+    );
+    volume
+}
+
+/// The turn splits both caps along y = 0. A narrow strip of the starting cap remains
+/// within tolerance of the envelope although its normal velocity is positive. In each
+/// section perpendicular to the axis the prism spans less than 30 degrees. At each
+/// radius the turn therefore covers the angle between the first and last intersections
+/// of the circle with the polygon, plus the turn. Integrate that angle against r dr
+/// over the section and then over axial height.
+#[test]
+fn a_hexagonal_prism_turned_about_a_tilted_axis() {
+    all_fixes();
+    let tool = hexagonal_prism(1.0);
+    for (tilt, angle, expected) in [
+        (-0.0259, 30.0, 941.621_025_952),
+        (-0.0259, 45.0, 1_234.617_123_552),
+        (-0.0259, 60.0, 1_527.613_221_152),
+        (-0.0259, 90.0, 2_113.605_416_352),
+        (-0.0259, 120.0, 2_699.597_611_552),
+        (-0.0259, 175.0, 3_773.916_636_085),
+        (0.0259, 30.0, 933.683_357_830),
+        (0.0259, 45.0, 1_222.710_621_356),
+        (0.0259, 60.0, 1_511.737_884_881),
+        (-0.026, 30.0, 941.642_197_746),
+        (-0.0258, 30.0, 941.599_848_195),
+    ] {
+        check_hexagon_turn(&tool, [0.0; 3], [tilt, 0.0, 1.0], angle, expected);
+    }
+}
+
+#[test]
+fn hexagonal_prism_nearly_upright_axis() {
+    all_fixes();
+    let tool = hexagonal_prism(1.0);
+    for (tilt, expected) in [
+        (-1e-6, 935.938_701_050),
+        (-1e-5, 935.940_743_939),
+        (-1e-4, 935.961_170_245),
+        (-1e-3, 936.165_174_667),
+    ] {
+        check_hexagon_turn(&tool, [0.0; 3], [tilt, 0.0, 1.0], 30.0, expected);
+    }
+}
+
+#[test]
+fn hexagonal_prism_scaled_down() {
+    all_fixes();
+    check_hexagon_turn(
+        &hexagonal_prism(0.01),
+        [0.0; 3],
+        [-0.0259, 0.0, 1.0],
+        30.0,
+        941.621_025_952 * 1e-6,
+    );
+}
+
+#[test]
+fn hexagonal_prism_in_rotated_frames() {
+    all_fixes();
+    let axis_of_turn = [-0.0259, 0.0, 1.0];
+    let expected = 941.621_025_952;
+    let original = check_hexagon_turn(
+        &hexagonal_prism(1.0),
+        [0.0; 3],
+        axis_of_turn,
+        30.0,
+        expected,
+    );
+    for (axis, angle, point) in [
+        ([0.0, 0.0, 1.0], 15.0, [0.0; 3]),
+        ([1.0, 0.0, 0.0], 5.0, [0.0; 3]),
+        ([1.0, 2.0, 3.0], 37.0, [10.0, -20.0, 30.0]),
+    ] {
+        let tool = hexagonal_prism(1.0);
+        let rotation = affine::rotation([0.0; 3], axis, degrees(angle)).unwrap();
+        tool.transform(&rotation).unwrap();
+        tool.transform(&affine::translation(point).unwrap())
+            .unwrap();
+        let turned = affine::apply_point(&rotation, axis_of_turn);
+        let volume = check_hexagon_turn(&tool, point, turned, 30.0, expected);
+        // The same strip is within tolerance in every frame. Only integration error remains.
+        assert!(
+            (volume - original).abs() < 1e-10 * original,
+            "{axis:?} at {angle} degrees"
+        );
+    }
+}
+
 /// A creased bar (brep-bench's convex polyhedron with corners `a u + b v + h n`, `h` in -4, 0, 4,
 /// `a` from `10 + |h| tan 2°` to `13 - |h| tan 2°`, `|b| ≤ 2 - |h| tan 2°`, `u = x`,
 /// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`) built as a degree-1 loft of its

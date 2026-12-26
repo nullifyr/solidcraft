@@ -1,0 +1,1 @@
+make: Solid Sweep keeps a planar patch when the entire turn stays behind its plane within the tool's tolerance

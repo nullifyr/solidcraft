@@ -338,6 +338,117 @@ impl Motion {
         }
     }
 
+    /// Whether the entire turn of a body enclosed by `reach` stays behind the plane through
+    /// `p` with outward unit normal `n` (known to `error`), to within `tolerance`.
+    ///
+    /// At each angle height is affine in the starting point. Its maximum over the
+    /// vertices' convex hull is attained at a vertex, and rotation preserves the
+    /// distance to that hull, so the bulge adds at most its length to the height.
+    /// By Rodrigues' formula a vertex's signed height is
+    /// `h + a (cos t - 1) + b sin t`, where `h` is its initial height, `a` the projection of
+    /// its radius vector onto the normal and `b` that of its tangent per radian. Up to half a turn
+    /// only positive `b` can add height. The amplitude then bounds every intermediate angle,
+    /// including a maximum very close to the start.
+    #[must_use]
+    pub fn turns_behind_plane(
+        &self,
+        reach: Reach<'_>,
+        p: V,
+        n: V,
+        error: f64,
+        tolerance: f64,
+    ) -> bool {
+        use crate::blend::fillet_section::interval::{box3, Ivl};
+
+        let Motion::Turn { point, axis, angle } = *self else {
+            return false;
+        };
+        if !angle.is_finite() || angle <= 0.0 || !error.is_finite() || error < 0.0 {
+            return false;
+        }
+        if !finite(point)
+            || !finite(axis)
+            || !finite(p)
+            || !finite(n)
+            || !tolerance.is_finite()
+            || tolerance < 0.0
+            || reach.points.is_empty()
+            || !reach.bulge.is_finite()
+            || reach.bulge < 0.0
+        {
+            return false;
+        }
+        let n = n.map(|v| Ivl::checked(v - error, v + error));
+        let axis = box3::boxed(axis);
+        let length = box3::norm(axis);
+        if length.lo <= 0.0 || !length.hi.is_finite() || box3::norm(n).lo <= 0.0 {
+            return false;
+        }
+        let axis = axis.map(|v| v / length);
+        let radial = box3::cross(axis, n);
+        reach.points.iter().all(|&vertex| {
+            if !finite(vertex) {
+                return false;
+            }
+            let q = box3::boxed(vertex);
+            let r = box3::subtract(q, box3::boxed(point));
+            let tangent = box3::cross(axis, r);
+            let h = box3::dot(n, box3::subtract(q, box3::boxed(p)));
+            let a = box3::dot(radial, tangent);
+            let b = box3::dot(n, tangent);
+            let b = if angle <= core::f64::consts::PI {
+                Ivl::from(b.hi.max(0.0))
+            } else {
+                b
+            };
+            (h + (a.square() + b.square()).sqrt() - a + Ivl::from(reach.bulge)).hi <= tolerance
+        })
+    }
+
+    /// Whether a front point on a supporting plane of a convex polyhedron with
+    /// these vertices cannot meet the polyhedron again during the turn. The
+    /// outward unit normal is known to `error`.
+    ///
+    /// With the coefficients of [`Motion::turns_behind_plane`], a front point
+    /// has b > 0. If a < 0 throughout the hull, its height stays positive up
+    /// to half a turn. Otherwise, for two points of the hull on the same orbit
+    /// separated by t < π, the height gain is `(b_start + b_end) tan(t/2)`.
+    /// If b > 0 throughout the hull this too excludes a return. Both tests are
+    /// affine in the vertex and only use signs, so the axis need not be unit.
+    #[must_use]
+    pub fn front_leaves_plane(&self, points: &[V], n: V, error: f64) -> bool {
+        use crate::blend::fillet_section::interval::{box3, Ivl};
+        let Motion::Turn { point, axis, angle } = *self else {
+            return false;
+        };
+        if !angle.is_finite() || angle <= 0.0 || angle >= core::f64::consts::PI {
+            return false;
+        }
+        if points.is_empty()
+            || !error.is_finite()
+            || error < 0.0
+            || !finite(point)
+            || !finite(axis)
+            || !finite(n)
+        {
+            return false;
+        }
+        let n = n.map(|v| Ivl::checked(v - error, v + error));
+        let axis = box3::boxed(axis);
+        let radial = box3::cross(axis, n);
+        let mut behind_axis = true;
+        let mut forward = true;
+        for &p in points {
+            let tangent = box3::cross(axis, box3::subtract(box3::boxed(p), box3::boxed(point)));
+            behind_axis &= box3::dot(radial, tangent).hi < 0.0;
+            forward &= box3::dot(n, tangent).lo > 0.0;
+            if !finite(p) || !(behind_axis || forward) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether this is a screw about the line through `origin` along the unit `axis`, rising
     /// `pitch` a turn, to rounding: a surface that screw sweeps then slides along itself.
     #[must_use]
@@ -3512,6 +3623,83 @@ mod tests {
         .checked()
         .unwrap();
         assert!(close(m.at([2.0, 0.0, 3.0], 1.0), [1.0, 1.0, 3.0]));
+    }
+
+    #[test]
+    fn a_vertex_reaches_past_both_ends_of_its_turn() {
+        let turn = Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: core::f64::consts::FRAC_PI_2,
+        };
+        // The vertex (3, -4) reaches x = 5 between x = 3 and x = 4 at the ends.
+        let behind = |x, bulge| {
+            let reach = Reach {
+                points: &[[2.0, -2.0, 1.0], [3.0, -4.0, 0.0]],
+                bulge,
+            };
+            turn.turns_behind_plane(reach, [x, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, 1e-5)
+        };
+        assert!(behind(5.0, 0.0));
+        assert!(behind(5.0, 5e-6));
+        assert!(!behind(5.0, 2e-5));
+        assert!(!behind(4.5, 0.0));
+        assert!(!behind(5.0, -1.0));
+        assert!(!behind(5.0, f64::NAN));
+    }
+
+    #[test]
+    fn a_turn_against_a_plane_checks_its_inputs_and_the_second_half() {
+        use core::f64::consts::FRAC_PI_2;
+        let turn = |angle| Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle,
+        };
+        let reach = Reach {
+            points: &[[0.0, 1.0, 0.0]],
+            bulge: 0.0,
+        };
+        let origin = [0.5, 0.0, 0.0];
+        let n = [1.0, 0.0, 0.0];
+        let behind = |angle, error| turn(angle).turns_behind_plane(reach, origin, n, error, 1e-5);
+        // x = -sin(t) starts decreasing but reaches 1 after three quarters of a turn.
+        assert!(behind(FRAC_PI_2, 0.0));
+        assert!(!behind(3.0 * FRAC_PI_2, 0.0));
+        for angle in [0.0, -FRAC_PI_2, f64::NAN, f64::INFINITY] {
+            assert!(!behind(angle, 0.0));
+        }
+        for error in [-1e-6, f64::NAN, f64::INFINITY] {
+            assert!(!behind(FRAC_PI_2, error));
+        }
+        let quarter = turn(FRAC_PI_2);
+        let empty = Reach {
+            points: &[],
+            bulge: 0.0,
+        };
+        assert!(!quarter.turns_behind_plane(empty, origin, n, 0.0, 1e-5));
+        assert!(!quarter.turns_behind_plane(reach, [f64::NAN; 3], n, 0.0, 1e-5));
+        assert!(!quarter.turns_behind_plane(reach, origin, [f64::INFINITY; 3], 0.0, 1e-5));
+    }
+
+    #[test]
+    fn a_planar_front_can_return_when_its_normal_velocity_changes_sign() {
+        let turn = Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: core::f64::consts::FRAC_PI_2,
+        };
+        // The orbit from (1, -1) to (1, 1) meets the right edge twice.
+        // It cannot return through the left edge, or through the top.
+        let points = [
+            [0.5, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.5, 1.0, 0.0],
+        ];
+        assert!(!turn.front_leaves_plane(&points, [1.0, 0.0, 0.0], 0.0));
+        assert!(turn.front_leaves_plane(&points, [-1.0, 0.0, 0.0], 0.0));
+        assert!(turn.front_leaves_plane(&points, [0.0, 1.0, 0.0], 0.0));
     }
 
     #[test]

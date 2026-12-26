@@ -488,7 +488,7 @@ fn with_fronts_together(cut: &Body, motion: &Motion) -> Result<Body> {
         return Err(Error::Unsupported(NOT_JOINED));
     }
     // a slide folds no wall, so none lies on a sphere
-    let bodies = parts_from_cut(cut, &sorted, motion, &groups, false)?;
+    let bodies = parts_from_cut(cut.copy()?, &sorted, motion, &groups, false)?;
     joined(bodies, cut, motion)
 }
 
@@ -650,7 +650,7 @@ pub fn swept_parts(body: &Body, motion: &Motion) -> Result<Vec<Body>> {
     let sorted = sort(&cut, &motion)?;
     // a wall that folds at an end closes its own part as it is: only the joined shell needs the
     // sphere it lies on
-    parts_from_cut(&cut, &sorted, &motion, &one_each(&sorted), false)
+    parts_from_cut(cut, &sorted, &motion, &one_each(&sorted), false)
 }
 
 /// [`swept_volume`] of `body`, given as `cut` at its characteristics, under the checked `motion`;
@@ -676,9 +676,86 @@ fn swept_from_cut(body: &Body, cut: &Body, motion: &Motion, spheres: bool) -> Re
             return Ok(swept);
         }
     }
+    if matches!(motion, Motion::Turn { .. }) {
+        match join_thin_prisms_last(cut, &sorted, motion, spheres) {
+            Ok(Some(swept)) => return Ok(swept),
+            Err(e) if stops(&e) => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
     // otherwise the solid united with the prism of each front face
-    let bodies = parts_from_cut(cut, &sorted, motion, &one_each(&sorted), spheres)?;
+    let bodies = parts_from_cut(cut.copy()?, &sorted, motion, &one_each(&sorted), spheres)?;
     joined(bodies, cut, motion)
+}
+
+/// A front face that barely rises above its plane sweeps a thin prism. Pairing
+/// that prism with a neighbour can lose their nearly tangent wall. Join the other
+/// prisms first. Keep the supporting plane if the resulting solid already bounds
+/// the sweep and passes the full check, otherwise include the thin prisms.
+fn join_thin_prisms_last(
+    cut: &Body,
+    sorted: &Sorted,
+    motion: &Motion,
+    spheres: bool,
+) -> Result<Option<Body>> {
+    let points = turn_reach(cut, &sorted.record)?;
+    let reach = Reach {
+        points: &points,
+        bulge: 0.0,
+    };
+    let tolerance = cut.tolerance()?;
+    let mut thin = Vec::new();
+    let mut rest = Vec::new();
+    let mut carried = sorted.front.clone();
+    let mut separate = sorted.record.faces.iter().all(|face| {
+        matches!(
+            face.surface,
+            Surface::Plane { .. } | Surface::PlaneThrough { .. }
+        )
+    });
+    for (i, &front) in sorted.front.iter().enumerate() {
+        if !front {
+            continue;
+        }
+        let face = sorted.record.faces.get(i).ok_or(Error::Exception)?;
+        let &(p, _) = sorted.inside.get(i).ok_or(Error::Exception)?;
+        let normal = cut.face_normal_at_point(&sorted.order, i, p)?;
+        if supporting_plane(motion, reach, tolerance, face, normal) {
+            thin.push(vec![i]);
+            *carried.get_mut(i).ok_or(Error::Exception)? = false;
+        } else {
+            separate = separate
+                && normal.is_some_and(|n| motion.front_leaves_plane(&points, n.value, n.bound));
+            rest.push(vec![i]);
+        }
+    }
+    if thin.is_empty() || rest.is_empty() {
+        return Ok(None);
+    }
+    let complete = |swept: &Body| -> Result<bool> {
+        Ok(bounds_the_sweep(swept, cut, motion)?
+            && reads_back(swept)?
+            && swept.check(crate::CheckLevel::All)?.is_valid())
+    };
+    // If no carried point returns to the tool, no two carried prisms overlap.
+    // The shell then joins them directly, even when the opposite cap's prism
+    // is itself too shallow for the boolean to distinguish from the tool.
+    if separate && convex(cut, sorted)? {
+        let kept: Vec<bool> = carried.iter().map(|f| !f).collect();
+        let swept = assemble(sorted, motion, &kept, false, &carried, false, spheres)?;
+        if complete(&swept)? {
+            return Ok(Some(swept));
+        }
+    }
+    let parts = parts_from_cut(cut.copy()?, sorted, motion, &rest, spheres)?;
+    join_in_either_order(parts, |swept| {
+        if complete(&swept)? {
+            return Ok(Some(swept));
+        }
+        let last = parts_from_cut(swept, sorted, motion, &thin, spheres)?;
+        joined(last, cut, motion).map(Some)
+    })
+    .map(Some)
 }
 
 /// The front faces of `s`, each a group of its own.
@@ -689,14 +766,22 @@ fn one_each(s: &Sorted) -> Vec<Vec<usize>> {
 
 /// `bodies`, the parts `cut` sweeps under `motion`, united and checked.
 fn joined(bodies: Vec<Body>, cut: &Body, motion: &Motion) -> Result<Body> {
-    // a union can lose a piece that lies along another within its tolerance and say nothing
+    join_in_either_order(bodies, |swept| {
+        let whole = bounds_the_sweep(&swept, cut, motion)? && reads_back(&swept)?;
+        Ok(whole.then_some(swept))
+    })
+}
+
+/// A union can lose a piece that lies along another within its tolerance and say
+/// nothing. Check the result in each order until one accounts for the whole sweep.
+fn join_in_either_order(
+    bodies: Vec<Body>,
+    finish: impl Fn(Body) -> Result<Option<Body>>,
+) -> Result<Body> {
     let mut why = Error::Unsupported(NOT_JOINED);
     let backwards = bodies.iter().rev().map(Body::copy).collect::<Result<_>>()?;
     for order in [bodies, backwards] {
-        match crate::boolean::union_all(order).and_then(|swept| {
-            let whole = bounds_the_sweep(&swept, cut, motion)? && reads_back(&swept)?;
-            Ok(whole.then_some(swept))
-        }) {
+        match crate::boolean::union_all(order).and_then(&finish) {
             Ok(Some(swept)) => return Ok(swept),
             Ok(None) => {}
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -706,16 +791,16 @@ fn joined(bodies: Vec<Body>, cut: &Body, motion: &Motion) -> Result<Body> {
     Err(why)
 }
 
-/// The cut body and the prism each of `groups` of its front faces sweeps ([`swept_parts`]);
+/// The starting body and the prism each group of front faces sweeps ([`swept_parts`]),
 /// `spheres` as [`assemble`]'s.
 fn parts_from_cut(
-    cut: &Body,
+    start: Body,
     sorted: &Sorted,
     motion: &Motion,
     groups: &[Vec<usize>],
     spheres: bool,
 ) -> Result<Vec<Body>> {
-    let mut bodies = vec![cut.copy()?];
+    let mut bodies = vec![start];
     for group in groups {
         let mut mark = vec![false; sorted.front.len()];
         for &fi in group {
@@ -778,7 +863,8 @@ fn read_back(swept: Body) -> Result<Body> {
 /// cannot have, judged at a point inside each of its faces. The motion is steady, so:
 ///
 /// - a face of the solid where it starts that moves out of it is inside what it sweeps: one left
-///   in the boundary is a face whose sweep the union lost;
+///   in the boundary is a face whose sweep the union lost, unless the whole sweep stays behind
+///   its plane to within the body's tolerance;
 /// - so is a face of the solid where it ends that moves into it;
 /// - no point of the boundary is inside the solid, where it starts or where it ends.
 ///
@@ -822,19 +908,20 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
             return Ok(false);
         }
         let on = |at: PointClass| at == PointClass::OnBoundary;
-        if on(start) == on(end) || record.faces.get(i).is_some_and(|f| screw_wall(f, motion)) {
+        let face = record.faces.get(i).ok_or(Error::Exception)?;
+        if on(start) == on(end) || screw_wall(face, motion) {
             continue;
         }
-        let side = match swept.face_normal_at_point(&order, i, p) {
-            Ok(Some(normal)) => motion.side(p, normal.value),
+        let (side, normal) = match swept.face_normal_at_point(&order, i, p) {
+            Ok(Some(normal)) => (motion.side(p, normal.value), Some(normal)),
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             // the point is singular (a cone's apex): another of the face's tells
             Ok(None) | Err(_) => {
-                let face = record.faces.get(i).ok_or(Error::Exception)?;
                 let &(_, outward) = sides.get(&i).ok_or(Error::Exception)?;
                 match side_inside(swept, &order, i, face, outward, motion) {
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-                    side => side.unwrap_or(Side::Along),
+                    Ok(side) => (side, None),
+                    Err(_) => (Side::Along, None),
                 }
             }
         };
@@ -844,10 +931,66 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
             Side::Along => false,
         };
         if left {
-            return Ok(false);
+            if !matches!(motion, Motion::Turn { .. }) {
+                return Ok(false);
+            }
+            let points = turn_reach(solid, &solid.to_record()?.0)?;
+            let reach = Reach {
+                points: &points,
+                bulge: 0.0,
+            };
+            if !supporting_plane(motion, reach, solid.tolerance()?, face, normal) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
+}
+
+/// Points whose convex hull encloses `body`: the vertices directly for a polyhedron (flat faces
+/// and straight edges, invariant under rigid motions), or the eight corners of `body.bounds()`
+/// when any face or edge is curved (exact extrema of curved geometry).
+fn turn_reach(body: &Body, record: &Record) -> Result<Vec<[f64; 3]>> {
+    let polyhedron = record.faces.iter().all(|f| {
+        matches!(
+            f.surface,
+            Surface::Plane { .. } | Surface::PlaneThrough { .. }
+        )
+    }) && record
+        .edges
+        .iter()
+        .all(|e| matches!(e.curve, solidcore_record::brep::Curve::Line { .. }));
+    if polyhedron {
+        return Ok(record.vertices.iter().map(|v| v.point).collect());
+    }
+    let (lo, hi) = body.bounds()?;
+    Ok(vec![
+        [lo[0], lo[1], lo[2]],
+        [hi[0], lo[1], lo[2]],
+        [lo[0], hi[1], lo[2]],
+        [hi[0], hi[1], lo[2]],
+        [lo[0], lo[1], hi[2]],
+        [hi[0], lo[1], hi[2]],
+        [lo[0], hi[1], hi[2]],
+        [hi[0], hi[1], hi[2]],
+    ])
+}
+
+/// A turn can lift a narrow strip beside a characteristic by less than the
+/// body's tolerance. The union can then keep the plane there.
+fn supporting_plane(
+    motion: &Motion,
+    reach: Reach<'_>,
+    tolerance: f64,
+    face: &Face,
+    normal: Option<crate::measure::Normal>,
+) -> bool {
+    let (Surface::Plane { origin, .. } | Surface::PlaneThrough { origin, .. }, Some(normal)) =
+        (&face.surface, normal)
+    else {
+        return false;
+    };
+    motion.turns_behind_plane(reach, *origin, normal.value, normal.bound, tolerance)
 }
 
 /// Whether `face` lies on a surface the screw `motion` itself sweeps, so that it moves along itself
@@ -3371,5 +3514,72 @@ mod tests {
             }
         }
         assert!(faults.is_empty(), "{faults:#?}");
+    }
+
+    #[test]
+    fn turn_reach_encloses_curved_bodies_without_false_supporting_plane() {
+        let tol = 1e-5;
+        // 1. Quadratic NURBS D-shape: all vertices lie on y = 0, while the spline wall bulges to y = +5.
+        let d_shape = extrude(
+            &[
+                line([10.0, 0.0], [20.0, 0.0]),
+                Curve::Nurbs {
+                    degree: 2,
+                    points: vec![
+                        [20.0, 0.0, 0.0, 1.0],
+                        [15.0, 10.0, 0.0, 1.0],
+                        [10.0, 0.0, 0.0, 1.0],
+                    ],
+                    knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                },
+            ],
+            [0.0, 0.0, 1.0],
+            5.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let d_pts = turn_reach(&d_shape, &d_shape.to_record().unwrap().0).unwrap();
+        let turn_cw = Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, -1.0],
+            angle: 0.1,
+        };
+        assert!(
+            !turn_cw.turns_behind_plane(
+                Reach {
+                    points: &d_pts,
+                    bulge: 0.0,
+                },
+                [15.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                0.0,
+                tol,
+            ),
+            "NURBS wall protruding +5 mm in front of y = 0 must not be certified behind it"
+        );
+
+        // 2. Cylinder R = 10 centered at origin: seam vertices lie only at x = +10 while opposite
+        //    generator reaches x = -10.
+        let cyl = crate::make_cylinder([0.0; 3], 10.0, 5.0).unwrap();
+        let cyl_pts = turn_reach(&cyl, &cyl.to_record().unwrap().0).unwrap();
+        assert!(
+            cyl_pts.iter().any(|p| p[0] <= -9.99),
+            "cylinder reach must cover opposite generator x = -10: {cyl_pts:?}"
+        );
+
+        // 3. Pointed cone (base R = 10, apex at z = 10) and inverted frustum (base R = 1e-3, top R = 10):
+        //    both must cover x = -10.
+        for cone in [
+            crate::make_cone([0.0; 3], 10.0, 0.0, 10.0).unwrap(),
+            crate::make_cone([0.0; 3], 1e-3, 10.0, 10.0).unwrap(),
+        ] {
+            let cone_pts = turn_reach(&cone, &cone.to_record().unwrap().0).unwrap();
+            assert!(
+                cone_pts.iter().any(|p| p[0] <= -9.99),
+                "cone reach must cover x = -10: {cone_pts:?}"
+            );
+        }
     }
 }

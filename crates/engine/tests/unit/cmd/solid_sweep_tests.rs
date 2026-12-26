@@ -14,6 +14,39 @@ fn volume_of(s: &Session, name: &str) -> f64 {
     solidcraft_kernel::measure(&b.body).unwrap().volume
 }
 
+/// A turn about a slightly tilted axis leaves the original prism and makes one swept body.
+#[test]
+fn a_six_sided_prism_turned_thirty_degrees() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hexagon"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [
+            [20.1937, 3.3859], [18.1937, 6.850001615], [14.1937, 6.850001615],
+            [12.1937, 3.3859], [14.1937, -0.078201615], [18.1937, -0.078201615]
+        ], "closed": true}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 8.5551, "body_name": "Prism"}));
+    run(
+        &mut s,
+        "solid.solid_sweep",
+        json!({"tool": "Prism", "motion": "turn", "axis": [-0.0259, 0, 1], "origin": [0, 0, 0], "angle": "30 deg", "body_name": "Swept"}),
+    );
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 2);
+    let total = &measured["total"];
+    // Eight tool faces. The sweep has six sides, one top (the rise is within tolerance),
+    // two bottom patches split at y = 0 and eight walls around the carried faces.
+    assert_eq!(total["faces"], 8 + 6 + 1 + 2 + 8);
+    // Integrate (-y, x + 0.0259 z, -0.0259 y) dotted with the outward normal on
+    // the three advancing sides and on the bottom for y > 0, then normalize the axis.
+    let flux = (1_115.892_239_611 + 3.645_723_962) / cad_geom::det::hypot(1.0, 0.0259);
+    let expected = 2.0 * (12.0 * 3.464101615 * 8.5551) + std::f64::consts::FRAC_PI_6 * flux;
+    assert!((total["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{total}");
+}
+
 /// A 60 x 40 x 10 plate, `Plate`, its top face at z = 10.
 fn plate() -> Session {
     let mut s = crate::session();
