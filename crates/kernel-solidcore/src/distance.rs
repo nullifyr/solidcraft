@@ -6,9 +6,9 @@
 //! points, each body offers the face there and the edges of that face that pass close by; the
 //! points are moved in turn to the nearest point of one feature from the other (alternating
 //! projection) until they settle, on analytic surfaces in closed form, on other surfaces through
-//! the record's point inversion ([`ExactSurface::project`]) and on curves by a bracketed search of
-//! the record curve's own points. A point that settles off its face (past the
-//! face's boundary) is dropped: the face's edges, offered too, then carry the minimum.
+//! the record's point inversion ([`ExactSurface::project`]) and on edges by the kernel's global
+//! closest-point solve over the edge interval. A point that settles past a face's boundary is
+//! dropped. The edges of the face then carry the minimum.
 //!
 //! Two features a small gap apart and curved apart (a rod beside a rod, or along a plate) hardly
 //! turn the points towards each other in a round, so the rounds run out first. Where both features
@@ -173,54 +173,22 @@ impl<'a> DistanceShape<'a> {
         out
     }
 
-    /// The point of `f` nearest `p`, with the parameter hint for the next call.
-    fn project(&self, f: Feature, p: Vec3, hint: &mut Hint) -> Option<Vec3> {
+    /// The point of `f` nearest `p`, with a surface parameter hint for the next call.
+    fn project(&self, f: Feature, p: Vec3, hint: &mut Option<[f64; 2]>) -> Result<Option<Vec3>> {
         match f {
             Feature::Face(i) => {
                 if let Some(q) = self.surface(i).and_then(|s| s.nearest(p)) {
-                    return Some(q);
+                    return Ok(Some(q));
                 }
-                let s = self.face_eval(i)?;
-                let uv = s.project(p, hint.uv, f64::INFINITY).or_else(|| s.project(p, None, f64::INFINITY))?;
-                hint.uv = Some(uv);
-                s.point(uv).filter(|q| q.is_finite())
+                let Some(s) = self.face_eval(i) else { return Ok(None) };
+                let Some(uv) = s.project(p, *hint, f64::INFINITY).or_else(|| s.project(p, None, f64::INFINITY)) else { return Ok(None) };
+                *hint = Some(uv);
+                Ok(s.point(uv).filter(|q| q.is_finite()))
             }
-            Feature::Edge(i) => self.edge_nearest(i, p, hint).map(|(q, _)| q),
+            // A closed edge's seam has a neighbour on each side. A local bracket clipped
+            // to the interval can strand the projection at the seam and falsely settle there.
+            Feature::Edge(i) => crate::edge_closest_point(self.body, i, p),
         }
-    }
-
-    /// The point of edge `i` nearest `p`, with the edge's direction there: the nearest of evenly
-    /// spaced points along it (or the last call's), narrowed between its neighbours by golden
-    /// section on the record curve's own points.
-    fn edge_nearest(&self, i: usize, p: Vec3, hint: &mut Hint) -> Option<(Vec3, Vec3)> {
-        let (c, [t0, t1]) = self.edge_eval(i)?;
-        let (t0, t1) = (*t0, *t1);
-        let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
-        let n = 32;
-        let step = (t1 - t0) / f64::from(n);
-        let start = match hint.t {
-            Some(t) if dist(t).is_finite() => t,
-            _ => (0..=n).map(|k| t0 + step * f64::from(k)).min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?,
-        };
-        let (mut lo, mut hi) = ((start - step).max(t0), (start + step).min(t1));
-        let golden = 0.5 * (5f64.sqrt() - 1.0);
-        for _ in 0..80 {
-            let (x, y) = (hi - golden * (hi - lo), lo + golden * (hi - lo));
-            if dist(x) <= dist(y) {
-                hi = y;
-            } else {
-                lo = x;
-            }
-        }
-        let t = [0.5 * (lo + hi), t0, t1].into_iter().min_by(|a, b| dist(*a).total_cmp(&dist(*b)))?;
-        hint.t = Some(t);
-        let q = c.point(t)?;
-        let h = (t1 - t0) * 1e-6;
-        let dir = match c.derivs(t) {
-            Some((_, d)) => d,
-            None => c.point((t + h).min(t1))? - c.point((t - h).max(t0))?,
-        };
-        q.is_finite().then_some((q, dir))
     }
 }
 
@@ -256,12 +224,6 @@ fn cores_of(s: &DistanceShape, f: Feature, reach: f64) -> [Option<Core>; 2] {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct Hint {
-    uv: Option<[f64; 2]>,
-    t: Option<f64>,
-}
-
 /// A point on a feature of each of two bodies, and how far apart they are.
 #[derive(Clone, Copy, Debug)]
 struct Pair {
@@ -284,16 +246,16 @@ impl Pair {
 
 /// Settle a pair of points on features `fa` of `a` and `fb` of `b`, starting from `pb` on `b`:
 /// the pair, and whether it came to rest before the rounds ran out.
-fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Option<(Pair, bool)> {
-    let (mut ha, mut hb) = (Hint::default(), Hint::default());
+fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Vec3) -> Result<Option<(Pair, bool)>> {
+    let (mut ha, mut hb) = (None, None);
     let size = a.body.size().max(b.body.size()).max(1.0);
     let scale = size.max(pb.len());
-    let mut q = b.project(fb, pb, &mut hb)?;
-    let mut p = a.project(fa, q, &mut ha)?;
+    let Some(mut q) = b.project(fb, pb, &mut hb)? else { return Ok(None) };
+    let Some(mut p) = a.project(fa, q, &mut ha)? else { return Ok(None) };
     let mut moved = f64::INFINITY;
     for _ in 0..MAX_ROUNDS {
-        let q2 = b.project(fb, p, &mut hb)?;
-        let p2 = a.project(fa, q2, &mut ha)?;
+        let Some(q2) = b.project(fb, p, &mut hb)? else { return Ok(None) };
+        let Some(p2) = a.project(fa, q2, &mut ha)? else { return Ok(None) };
         moved = p2.dist(p).max(q2.dist(q));
         p = p2;
         q = q2;
@@ -302,7 +264,7 @@ fn settle(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, pb: Ve
         }
     }
     // Far from the origin `scale` stops the rounds at a step that is not yet small for the bodies.
-    Some((Pair::new(p, q)?, moved <= 1e-12 * size))
+    Ok(Pair::new(p, q).map(|pair| (pair, moved <= 1e-12 * size)))
 }
 
 /// Whether feature `f` of `s` is known in closed form: an analytic surface, or a line, a circle or
@@ -323,56 +285,63 @@ fn closed_form(s: &DistanceShape, f: Feature) -> bool {
 /// a pair `slow` whose rounds ran out: none unless both are known in [`closed_form`]. Where one
 /// lies on the other side of the faces from `slow`, the faces cross between the two, and the
 /// crossing is given too.
-fn settle_from_cores(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, slow: Pair) -> Vec<Pair> {
+fn settle_from_cores(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, slow: Pair) -> Result<Vec<Pair>> {
     if !closed_form(a, fa) || !closed_form(b, fb) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for pair in from_cores_of_b(a, fa, b, fb, slow.on_b).into_iter().chain(from_cores_of_b(b, fb, a, fa, slow.on_a).into_iter().map(Pair::swapped)) {
-        out.extend(crossing(a, fa, b, fb, slow, pair));
+    let from_b = from_cores_of_b(a, fa, b, fb, slow.on_b)?;
+    let from_a = from_cores_of_b(b, fb, a, fa, slow.on_a)?;
+    for pair in from_b.into_iter().chain(from_a.into_iter().map(Pair::swapped)) {
+        out.extend(crossing(a, fa, b, fb, slow, pair)?);
         out.push(pair);
     }
-    out
+    Ok(out)
 }
 
 /// The pairs whose point on feature `fa` of `a` is the one nearest a core of feature `fb` of `b`,
 /// looked for from `start`, a point on `fb`.
-fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, start: Vec3) -> Vec<Pair> {
+fn from_cores_of_b(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, start: Vec3) -> Result<Vec<Pair>> {
     let size = a.body.size().max(b.body.size()).max(1.0);
     let flat = |s: &DistanceShape, f: Feature| matches!(f, Feature::Face(i) if matches!(s.surface(i), Some(FaceSurface::Plane { .. })));
     if flat(a, fa) && flat(b, fb) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let from = |core: Core| {
-        let mut hint = Hint::default();
-        let mut p = a.project(fa, core.nearest(start)?, &mut hint)?;
+    let mut pairs = Vec::new();
+    'core: for core in cores_of(b, fb, size).into_iter().flatten() {
+        let mut hint = None;
+        let Some(seed) = core.nearest(start) else { continue };
+        let Some(mut p) = a.project(fa, seed, &mut hint)? else { continue };
         for _ in 0..CORE_ROUNDS {
-            let next = a.project(fa, core.nearest(p)?, &mut hint)?;
+            let Some(q) = core.nearest(p) else { continue 'core };
+            let Some(next) = a.project(fa, q, &mut hint)? else { continue 'core };
             let moved = next.dist(p);
             p = next;
             if moved <= 1e-10 * size {
                 break;
             }
         }
-        Pair::new(p, b.project(fb, p, &mut Hint::default())?)
-    };
-    cores_of(b, fb, size).into_iter().flatten().filter_map(from).collect()
+        if let Some(q) = b.project(fb, p, &mut None)? {
+            pairs.extend(Pair::new(p, q));
+        }
+    }
+    Ok(pairs)
 }
 
 /// Where the features cross between the pairs `outside` and `inside`, when the bodies lie the
 /// other way round at `inside`: the pair halving the way between them comes to.
-fn crossing(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, outside: Pair, inside: Pair) -> Option<Pair> {
+fn crossing(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, outside: Pair, inside: Pair) -> Result<Option<Pair>> {
     let gap = outside.on_a - outside.on_b;
     if inside.distance == 0.0 || same_way_round(inside.on_a, inside.on_b, gap) {
-        return None;
+        return Ok(None);
     }
-    let (mut ha, mut hb) = (Hint::default(), Hint::default());
+    let (mut ha, mut hb) = (None, None);
     let (mut lo, mut hi) = (outside.on_b, inside.on_b);
     let mut best = inside;
     for _ in 0..64 {
-        let p = a.project(fa, (lo + hi) * 0.5, &mut ha)?;
-        let q = b.project(fb, p, &mut hb)?;
-        let pair = Pair::new(p, q)?;
+        let Some(p) = a.project(fa, (lo + hi) * 0.5, &mut ha)? else { return Ok(None) };
+        let Some(q) = b.project(fb, p, &mut hb)? else { return Ok(None) };
+        let Some(pair) = Pair::new(p, q) else { return Ok(None) };
         if pair.distance < best.distance {
             best = pair;
         }
@@ -382,7 +351,7 @@ fn crossing(a: &DistanceShape, fa: Feature, b: &DistanceShape, fb: Feature, outs
             hi = q;
         }
     }
-    Some(best)
+    Ok(Some(best))
 }
 
 /// The minimum distance between the bodies of `a` and `b`, when it may be within `limit` (mm;
@@ -440,12 +409,12 @@ fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, sear
                     if !tried.insert((xa, xb)) {
                         continue;
                     }
-                    let Some((settled, rested)) = settle(a, xa, b, xb, c.b) else { continue };
+                    let Some((settled, rested)) = settle(a, xa, b, xb, c.b)? else { continue };
                     let holds = |s: &DistanceShape, f: Feature, x: Vec3| match f {
                         Feature::Face(i) => s.on_face(i as u32, x),
                         Feature::Edge(_) => Ok(true),
                     };
-                    let more = if rested || search == Search::RoundsOnly { Vec::new() } else { settle_from_cores(a, xa, b, xb, settled) };
+                    let more = if rested || search == Search::RoundsOnly { Vec::new() } else { settle_from_cores(a, xa, b, xb, settled)? };
                     for Pair { distance, on_a, on_b } in std::iter::once(settled).chain(more) {
                         // Whether a point is on its face is the dear part: asked only of a nearer pair.
                         if best.is_none_or(|bd| distance < bd.distance) && holds(a, xa, on_a)? && holds(b, xb, on_b)? {

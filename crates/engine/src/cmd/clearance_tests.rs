@@ -117,6 +117,28 @@ fn distances_are_exact_on_edges_and_curved_faces() {
     assert_eq!(all["near"].as_array().map(Vec::len), Some(3), "{all}");
 }
 
+/// The widest rim faces the post along the line between the axes. Mirroring the post
+/// across the rim's seam must leave both the gap and the clearance decision unchanged.
+#[test]
+fn cone_rim_to_post_on_both_sides_of_the_seam() {
+    for y in [-1.0, 1.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cone", json!({"radius": 5, "top_radius": 10, "height": 10}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "base": [15.2, y, -5], "axis": "Z", "operation": "new"}));
+        let gap = (15.2_f64 * 15.2 + y * y).sqrt() - 10.0 - 5.0;
+        let measure = run(&mut s, "inspect.measure", json!({"items": [{"type": "body", "name": "Body1"}, {"type": "body", "name": "Body2"}]}));
+        assert!((f(&measure["distance_mm"]) - gap).abs() < 1e-8, "{measure}");
+        for limit in [0.25, gap + 1e-6] {
+            let r = run(&mut s, "inspect.clearance", json!({"clearance": limit}));
+            let near = &r["near"][0];
+            assert!((f(&near["distance_mm"]) - gap).abs() < 1e-8 && near.get("exact").is_none(), "y={y}: {r}");
+        }
+        let r = run(&mut s, "inspect.clearance", json!({"clearance": gap - 1e-6}));
+        assert_eq!(r["near"], json!([]), "{r}");
+        assert_eq!(r["unchecked"], json!([]), "{r}");
+    }
+}
+
 /// A pin in a hole 0.2 mm wider all round, in a plate whose mesh is coarser than that gap: the
 /// plate's flat faces reach over the hole on their surfaces but not on the faces, so the
 /// distance is the gap to the hole's wall.

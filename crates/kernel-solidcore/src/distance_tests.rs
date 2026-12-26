@@ -62,6 +62,36 @@ fn parallel_rods_are_as_far_apart_as_their_sides() {
     }
 }
 
+/// The post spans both caps. Its distance to the wider rim is the axis separation
+/// less the radii, also when the rim is underneath or both axes are tilted.
+#[test]
+fn a_post_beside_a_cone_is_as_far_as_its_wider_rim() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    for (axis, side) in axes() {
+        let plane = Plane { origin: Vec3::ZERO, x: side, y: axis };
+        for (base, top) in [(5.0, 10.0), (10.0, 5.0)] {
+            let section = [Vec2::ZERO, Vec2::new(base, 0.0), Vec2::new(top, 10.0), Vec2::new(0.0, 10.0)];
+            let region = Region2 { outer: Loop2::polygon(&section), holes: vec![] };
+            let revolve = |angle| crate::revolve(&plane, std::slice::from_ref(&region), Vec2::ZERO, Vec2::Y, angle).unwrap().pop().unwrap();
+            let cone = revolve(std::f64::consts::TAU);
+            for gap in [0.0, 0.2] {
+                let separation = 15.0_f64 + gap;
+                let x = (separation * separation - 1.0).sqrt();
+                for y in [-1.0, 1.0] {
+                    let post = cylinder(side * x + axis.cross(side) * y - axis * 5.0, axis, 5.0, 30.0).unwrap();
+                    assert_apart(&cone, &post, gap, &format!("radii {base} to {top}, axis {axis:?}, y={y}"));
+                }
+            }
+            // A quarter turn sweeps toward the sketch normal. A post on the other
+            // side comes closest at the start of the arc, 5.2 mm across and 1 mm aside.
+            let quarter = revolve(std::f64::consts::FRAC_PI_2);
+            let post = cylinder(side * 15.2 - plane.normal() - axis * 5.0, axis, 5.0, 30.0).unwrap();
+            assert_apart(&quarter, &post, (5.2_f64 * 5.2 + 1.0).sqrt() - 5.0, "post beyond the trimmed rim");
+        }
+    }
+}
+
 /// A rod lying a gap above a plate.
 #[test]
 fn a_rod_along_a_plate_is_as_far_as_its_lowest_line() {
