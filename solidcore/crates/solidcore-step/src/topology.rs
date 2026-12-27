@@ -1393,9 +1393,15 @@ impl<'b, 'a> Builder<'b, 'a> {
         let across = |why| format!("edge #{id}: an edge with no curve whose faces do not meet along it (faces #{fa} and #{fb}: {why})");
         let (curve, interval) = match self.conic_left_by_loops(id, [*fa, *fb], [sa, sb], [ps, pe], reach) {
             Ok(Some(arc)) => arc,
-            Ok(None) | Err(_) => crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach)
-                .map_err(|m| format!("edge #{id}: {m}"))?
-                .or_else(|why| crate::kernel::boundary_between(sa, sb, v3(ps), v3(pe), tol).ok_or_else(|| across(why)))?,
+            Ok(None) | Err(_) => {
+                crate::kernel::intersection_between(sa, sb, v3(ps), v3(pe), tol, reach).map_err(|m| format!("edge #{id}: {m}"))?.or_else(|why| {
+                    // A side found from the faces and the vertices alone would serve both edges.
+                    if self.has_curveless_twin(id, [*fa, *fb]) {
+                        return Err(across(why));
+                    }
+                    crate::kernel::boundary_between(sa, sb, v3(ps), v3(pe), tol).ok_or_else(|| across(why))
+                })?
+            }
         };
         let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{id}: {m}"))?;
         let start = eval.point(interval[0]).ok_or_else(|| format!("edge #{id}: no point at {}", interval[0]))?;
@@ -1486,6 +1492,26 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
         }
         Ok(selected)
+    }
+
+    /// Whether another edge with no curve joins the same two points on the same two faces, so that
+    /// nothing in the file tells the two edges apart.
+    fn has_curveless_twin(&mut self, id: u64, faces: [u64; 2]) -> bool {
+        let ex = self.ex;
+        let ends = |edge| -> Option<[u64; 2]> {
+            let p = ex.get(edge)?.params();
+            Some([p.get(1)?.as_ref_id()?, p.get(2)?.as_ref_id()?])
+        };
+        let [face, _] = faces;
+        let (Some([a, b]), Some(face)) = (ends(id), ex.get(face)) else {
+            return false;
+        };
+        face_edge_loops(ex, face).into_iter().flatten().any(|other| {
+            other != id
+                && self.faces_using(other) == faces
+                && ends(other)
+                    .is_some_and(|[p, q]| self.at_one_point(a, p) && self.at_one_point(b, q) || self.at_one_point(a, q) && self.at_one_point(b, p))
+        })
     }
 
     /// Vertex `v`'s tolerance as read so far.

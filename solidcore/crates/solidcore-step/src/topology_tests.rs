@@ -1471,6 +1471,96 @@ fn a_curveless_spline_edge_cannot_bridge_a_broken_boundary_or_close_an_open_shel
     assert_eq!(open.solids[0].brep.faces.len(), 5);
 }
 
+#[test]
+fn two_curveless_edges_between_the_same_vertices_on_one_patch_are_refused() {
+    // A 40 x 25 x 12 block with a lens-shaped spline pocket in its top face: both v=0 and v=1
+    // boundaries of the pocket patch run between (10, 12.5, 12) and (30, 12.5, 12) with a 2e-4 mm
+    // bow off z = 12. Recovering either side arbitrarily would assign both rim edges the same curve
+    // and let cleanup drop the pocket while closing a plain 12,000 mm^3 block.
+    let top_plane = BSurface::Plane { origin: [0.0, 0.0, 12.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    // With one rim past the boundary proof's limit only the other can be proved, and it must not serve both.
+    for bow @ [low, high] in [[-4e-4; 2], [4e-4; 2], [4e-4, 4e-3], [4e-3, 4e-4]] {
+        let pocket_patch = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: vec![
+                vec![[10.0, 12.5, 12.0], [10.0, 12.5, 12.0], [10.0, 12.5, 12.0]],
+                vec![[20.0, 4.5, 12.0 + low], [20.0, 12.5, 2.0], [20.0, 20.5, 12.0 + high]],
+                vec![[30.0, 12.5, 12.0], [30.0, 12.5, 12.0], [30.0, 12.5, 12.0]],
+            ],
+        };
+        for (a, b) in [(&pocket_patch, &top_plane), (&top_plane, &pocket_patch)] {
+            let found = crate::kernel::boundary_between(a, b, v3([10.0, 12.5, 12.0]), v3([30.0, 12.5, 12.0]), 1e-5);
+            assert_eq!(found.is_none(), low == high, "{bow:?}");
+        }
+        // Full closed-shell STEP import with both rim curves omitted must refuse rather than drop the pocket.
+        let mut w = W::default();
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [0.0, 25.0, 0.0],
+            [40.0, 25.0, 0.0],
+            [0.0, 0.0, 12.0],
+            [40.0, 0.0, 12.0],
+            [0.0, 25.0, 12.0],
+            [40.0, 25.0, 12.0],
+        ];
+        let v: Vec<_> = corners.into_iter().map(|p| w.vertex(p)).collect();
+        let va = w.vertex([10.0, 12.5, 12.0]);
+        let vb = w.vertex([30.0, 12.5, 12.0]);
+        let rim0 = w.add(format!("EDGE_CURVE('',#{va},#{vb},$,.T.)"));
+        let rim1 = w.add(format!("EDGE_CURVE('',#{va},#{vb},$,.T.)"));
+        let line = |w: &mut W, i: usize, j: usize| w.line_edge((v[i], corners[i]), (v[j], corners[j]), true, 1.0);
+        let (e02, e23, e13, e01) = (line(&mut w, 0, 2), line(&mut w, 2, 3), line(&mut w, 1, 3), line(&mut w, 0, 1));
+        let (e45, e57, e67, e46) = (line(&mut w, 4, 5), line(&mut w, 5, 7), line(&mut w, 6, 7), line(&mut w, 4, 6));
+        let (e15, e04, e26, e37) = (line(&mut w, 1, 5), line(&mut w, 0, 4), line(&mut w, 2, 6), line(&mut w, 3, 7));
+        let quad = |w: &mut W, edges: [(u64, bool); 4], origin: V, normal: V, ref_dir: V| {
+            let uses = edges.map(|(e, s)| w.oe(e, s));
+            let bound = w.bound(&uses, true, true);
+            let plane = w.plane(origin, normal, ref_dir);
+            w.face(&[bound], plane, true)
+        };
+        let bottom = quad(&mut w, [(e02, true), (e23, true), (e13, false), (e01, false)], [0.0, 0.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        let front = quad(&mut w, [(e01, true), (e15, true), (e45, false), (e04, false)], [0.0, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let back = quad(&mut w, [(e26, true), (e67, true), (e37, false), (e23, false)], [0.0, 25.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]);
+        let left = quad(&mut w, [(e04, true), (e46, true), (e26, false), (e02, false)], [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+        let right = quad(&mut w, [(e13, true), (e37, true), (e57, false), (e15, false)], [40.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let top_outer_uses = [w.oe(e45, true), w.oe(e57, true), w.oe(e67, false), w.oe(e46, false)];
+        let top_outer = w.bound(&top_outer_uses, true, true);
+        let top_inner_uses = [w.oe(rim1, true), w.oe(rim0, false)];
+        let top_inner = w.bound(&top_inner_uses, false, true);
+        let top_surf = w.plane([0.0, 0.0, 12.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top = w.face(&[top_outer, top_inner], top_surf, true);
+        let pocket_uses = [w.oe(rim0, true), w.oe(rim1, false)];
+        let pocket_bound = w.bound(&pocket_uses, true, true);
+        let rows = [
+            [[10.0, 12.5, 12.0], [10.0, 12.5, 12.0], [10.0, 12.5, 12.0]],
+            [[20.0, 4.5, 12.0 + low], [20.0, 12.5, 2.0], [20.0, 20.5, 12.0 + high]],
+            [[30.0, 12.5, 12.0], [30.0, 12.5, 12.0], [30.0, 12.5, 12.0]],
+        ];
+        let grid: String = rows
+            .into_iter()
+            .map(|row| {
+                let ids: Vec<_> = row.into_iter().map(|p| format!("#{}", w.pt(p))).collect();
+                format!("({})", ids.join(","))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let surf =
+            w.add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',2,2,({grid}),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.0,1.0),(0.0,1.0),.UNSPECIFIED.)"));
+        let pocket = w.face(&[pocket_bound], surf, true);
+        let shell = closed_shell(&mut w, &[bottom, top, front, back, left, right, pocket]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        let read = read_solids_with(&w.file_with_uncertainty(&[solid], 1e-5), &FoldedTrims);
+        assert!(read.solids.iter().all(|s| s.sheet), "bow {bow:?}: pocket was dropped and closed");
+        assert!(
+            read.failures.iter().any(|f| f.message.contains("an edge with no curve whose faces do not meet along it")),
+            "bow {bow:?}: {:?}",
+            read.failures
+        );
+    }
+}
+
 /// An edge with no curve whose two faces do not meet along it cannot be rebuilt: its face is
 /// refused with that cause, not as an unreadable reference. Here the wall line runs between the
 /// wall and a plane y = 0 moved to y = -1, which the wall's cylinder meets only at x = sqrt(24);

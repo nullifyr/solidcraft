@@ -1,1 +1,1 @@
-exchange: a STEP edge with no curve between two nearly meeting spline boundaries keeps both faces of a previously open body (#26266)
+exchange: a STEP edge with no curve along a spline boundary meeting a spline or analytic face keeps both faces of a previously open body (#26266)

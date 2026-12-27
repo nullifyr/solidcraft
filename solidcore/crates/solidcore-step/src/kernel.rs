@@ -580,7 +580,7 @@ pub(crate) fn boundary_between(a: &Surface, b: &Surface, from: Vec3, to: Vec3, t
     // Each end must identify a distinct vertex, even on a very short edge.
     let half_chord = 0.5 * from.dist(to);
     let mut candidates = Vec::new();
-    for (patch, other) in [(a, b), (b, a)] {
+    for (patch, other, first_face) in [(a, b, true), (b, a, false)] {
         let curves = match patch {
             Surface::Spline { u_knots, v_knots, points } => sides(u_knots, v_knots, points, |knots, points| Curve::Spline { knots, points }),
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
@@ -605,22 +605,30 @@ pub(crate) fn boundary_between(a: &Surface, b: &Surface, from: Vec3, to: Vec3, t
             let (first, last) = (p.dist(start), q.dist(end));
             if first <= tol && last <= tol && first < half_chord && last < half_chord {
                 let off = first.max(last);
-                candidates.push((off, curve, interval, other));
+                candidates.push((off, curve, interval, other, first_face));
             }
         }
     }
-    candidates
+    let certified: Vec<_> = candidates
         .into_iter()
-        .filter_map(|(off, curve, interval, other)| {
+        .filter_map(|(off, curve, interval, other, first_face)| {
             let gap = gap_to(other, &curve, interval)?;
-            (gap <= cap && SURFACE_GAP_MARGIN * gap < limit).then_some((off, gap, curve, interval))
+            (gap <= cap && SURFACE_GAP_MARGIN * gap < limit).then_some((off, gap, curve, interval, first_face))
         })
+        .collect();
+    // Two sides of one patch that both join the vertices along the other face are two edges.
+    // Nothing here says which of them this edge is.
+    if certified.iter().enumerate().any(|(i, x)| certified.iter().skip(i + 1).any(|y| x.4 == y.4 && x.2 != y.2)) {
+        return None;
+    }
+    certified
+        .into_iter()
         .min_by(|a, b| {
             a.0.total_cmp(&b.0)
                 .then_with(|| a.1.total_cmp(&b.1))
                 .then_with(|| order(&a.2).partial_cmp(&order(&b.2)).unwrap_or(std::cmp::Ordering::Equal))
         })
-        .map(|(_, _, curve, interval)| (curve, interval))
+        .map(|(_, _, curve, interval, _)| (curve, interval))
 }
 
 /// Prove a closed conic from a loop's other edge lies on both analytic supports.
