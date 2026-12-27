@@ -1664,7 +1664,7 @@ impl<'t> Assembly<'t> {
         if lenses > 0 {
             notes.push(format!(
                 "{lenses} faces between two edges that lie within {} mm of each other left out, the two edges made one (SMLib's check fails such a face)",
-                self.tol
+                self.pcurve_tolerance()
             ));
         }
         // Each face's pcurves; a face whose loops disagree with its same_sense is turned over.
@@ -3627,8 +3627,8 @@ const SEAM_SLIVER: f64 = 1e-3;
 /// one straight (u, v) line and back along the same line: two distinct edges between the same
 /// two distinct vertices, at least one of them not a straight 3D line (two straight edges between
 /// the same vertices are one line, and so is their closed form), each pcurve a straight line, and
-/// the second running against the first. Such a loop encloses no (u, v) area. Two uses round a
-/// period (two half circles of one rim) run the same way, and are not this.
+/// the second matching the first at both ends in reverse loop order. Such a loop encloses no
+/// (u, v) area. Two uses round a period (two half circles of one rim) run the same way.
 fn retraced_line(edges: &[EdgeB], uses: &[(u32, bool)], pcurves: &[Option<Curve2>]) -> bool {
     let ([(a, fa), (b, fb)], [Some(pa), Some(pb)]) = (uses, pcurves) else { return false };
     let (Some(ea), Some(eb)) = (edges.get(*a as usize), edges.get(*b as usize)) else { return false };
@@ -3640,18 +3640,22 @@ fn retraced_line(edges: &[EdgeB], uses: &[(u32, bool)], pcurves: &[Option<Curve2
     if a == b || s == t || s2 != t || t2 != s || (matches!(ea.curve, BCurve::Line { .. }) && matches!(eb.curve, BCurve::Line { .. })) {
         return false;
     }
-    // A straight pcurve's run in loop order: its two control points, end less start.
-    let run = |pc: &Curve2, forward: bool| match pc {
-        Curve2::Spline { knots, points } if knots.len() == 4 => match points.as_slice() {
-            [p, q] => Some(if forward { [q[0] - p[0], q[1] - p[1]] } else { [p[0] - q[0], p[1] - q[1]] }),
-            _ => None,
-        },
-        _ => None,
+    // Compare the straight segments in loop order. Matching both ends in reverse
+    // bounds the gap everywhere by linear interpolation. At a sphere's poles two
+    // meridians share both vertices but have different u coordinates.
+    let segment = |pc: &Curve2, forward: bool| {
+        let Curve2::Spline { knots, points } = pc else { return None };
+        let [p, q] = points.as_slice() else { return None };
+        (knots.len() == 4).then_some(if forward { [*p, *q] } else { [*q, *p] })
     };
-    match (run(pa, *fa), run(pb, *fb)) {
-        (Some(x), Some(y)) => x[0] * y[0] + x[1] * y[1] < 0.0,
-        _ => false,
-    }
+    let (Some([p, q]), Some([r, s])) = (segment(pa, *fa), segment(pb, *fb)) else { return false };
+    // Use the pcurve projection's parameter padding per axis, independent of the
+    // raised 3D edge tolerances that can cover the whole face.
+    let same_span = |a: f64, b: f64, c: f64, d: f64| {
+        let pad = 1e-9 * (1.0 + (b - a).abs().max((d - c).abs()));
+        pad.is_finite() && (a - d).abs() <= pad && (b - c).abs() <= pad
+    };
+    (q[0] - p[0]) * (s[0] - r[0]) + (q[1] - p[1]) * (s[1] - r[1]) < 0.0 && same_span(p[0], q[0], r[0], s[0]) && same_span(p[1], q[1], r[1], s[1])
 }
 
 /// The control points of `pcurve` in (u, v), a rational one's divided out (none of weight 0).

@@ -272,7 +272,9 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "e8b52b3c314cf40f"),
     ("tests/step-regressions/hole_round_revolved.step", "700c86e3dec6272c"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "a73ddd646251abb1"),
-    ("tests/step-regressions/pocket_lens_wall.step", "b78c4dd150e961a1"),
+    // An empty part number in PRODUCT, as for the other unnamed parts. Repeating the
+    // product name there as the old writer did gives the original b78c4dd150e961a1.
+    ("tests/step-regressions/pocket_lens_wall.step", "09be01e02611f945"),
     ("tests/step-regressions/ring_arc_spline_10_digits.step", "90da08ba4d63da76"),
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
     ("tests/step-regressions/ring_spline_ends_apart_two_faces.step", "dcb475e42b54428e"),

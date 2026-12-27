@@ -1,0 +1,1 @@
+exchange: STEP import keeps a pocket wall between two arcs on a cylinder and reads the plate as a closed solid (#26293)

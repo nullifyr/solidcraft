@@ -20,7 +20,7 @@
 //!
 //! One shape is collapsed whether the read refuses it or not ([`Assembly::collapse_coincident_pairs`]):
 //! a face whose one loop is two edges between the same two vertices, proved within the
-//! tolerance of each other everywhere, on a surface where such a loop bounds only what lies
+//! pcurve fitting tolerance of each other everywhere, on a surface where such a loop bounds only what lies
 //! between its two edges (a plane, a cylinder or a cone). Every point of that face lies within
 //! the tolerance of either edge, so it is no face at the tolerance: kept, it fails SMLib's check
 //! (`SmFace` tests #33 and #34, two coincident edges of one face) and every operation on the
@@ -230,7 +230,10 @@ impl Assembly<'_> {
         }
         let Some(c) = self.sliver(fi)? else { return Ok(None) };
         let ([pair], true, true) = (c.pairs.as_slice(), c.short.is_empty(), c.merged.is_empty()) else { return Ok(None) };
-        if !self.edges_alongside(pair.kept, pair.gone, pair.against, self.tol)? {
+        // A file's uncertainty can cover gaps elsewhere in the body and exceed the
+        // width of a real wall. Only discard it before making its trims if the edges
+        // coincide even at the accuracy used to construct those trims.
+        if !self.edges_alongside(pair.kept, pair.gone, pair.against, self.pcurve_tolerance())? {
             return Ok(None);
         }
         // Build the baseline tolerance log once on demand so `read_takes` can replay only the

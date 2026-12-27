@@ -363,6 +363,51 @@ fn a_sphere_bounded_by_its_poles_is_the_whole_ball() {
     assert!((v - ball).abs() < 1e-6 * ball, "{v} vs {ball}");
 }
 
+/// Two half circles on a unit sphere, both stored south to north. The loop goes up
+/// the meridian through +y and back down the one through +x.
+fn lune_meridians(asm: &mut Assembly<'_>) -> [(u32, bool); 2] {
+    let south = asm.add_vertex([0.0, 0.0, -1.0]).unwrap();
+    let north = asm.add_vertex([0.0, 0.0, 1.0]).unwrap();
+    let mut meridian = |id, x_axis| {
+        let frame = Frame { origin: [0.0; 3], x_axis, y_axis: [0.0, 0.0, 1.0] };
+        asm.add_edge(id, BCurve::Circle { frame, radius: 1.0 }, [-FRAC_PI_2, FRAC_PI_2], [south, north]).unwrap().0
+    };
+    [(meridian(1, [0.0, 1.0, 0.0]), true), (meridian(2, [1.0, 0.0, 0.0]), false)]
+}
+
+/// On the sphere's quarter grid the poles are at v = -1 and 1.
+fn meridian_pcurve(u: f64) -> Option<Curve2> {
+    Some(Curve2::Spline { knots: vec![-1.0, -1.0, 1.0, 1.0], points: vec![[u, -1.0], [u, 1.0]] })
+}
+
+#[test]
+fn a_sphere_lune_keeps_both_meridians_without_requesting_trims() {
+    struct NoTrims;
+    impl Trims for NoTrims {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("the lune has two exact meridians".into())
+        }
+    }
+
+    let mut asm = Assembly::new(1e-6, Some(&NoTrims));
+    let uses = lune_meridians(&mut asm);
+    assert!(!retraced_line(&asm.edges, &uses, &[meridian_pcurve(1.0), meridian_pcurve(0.0)]));
+
+    let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let sphere = BSurface::Sphere { frame, radius: 1.0 };
+    let face = asm.add_face(3, sphere, vec![Bound::Edges(uses.to_vec())], None, true).unwrap();
+    let lune = asm.finish(0, "lune".into(), vec![vec![(face, true)]], Kind::Open { voids: false, outer: true }).unwrap();
+    assert_eq!((lune.brep.faces.len(), lune.brep.edges.len()), (1, 2));
+    solidcore_ops::record_check::agreement(&lune.brep).unwrap();
+}
+
+#[test]
+fn two_arcs_given_the_same_straight_pcurve_retrace_it() {
+    let mut asm = Assembly::new(1e-6, None);
+    let uses = lune_meridians(&mut asm);
+    assert!(retraced_line(&asm.edges, &uses, &[meridian_pcurve(1.0), meridian_pcurve(1.0)]));
+}
+
 /// The spline constructors refuse what no spline is: knots that decrease or leave no domain,
 /// coordinates that are not numbers, weights that are not positive.
 #[test]

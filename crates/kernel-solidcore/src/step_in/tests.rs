@@ -13944,6 +13944,7 @@ fn a_pocket_whose_curved_wall_is_a_lens_between_two_arcs_imports_closed() {
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("as surfaces")), "{:?}", imp.warnings);
     let body = &imp.bodies[0].body;
+    assert!(imp.bodies[0].closed && body.is_manifold_solid().unwrap(), "{:?}", imp.warnings);
     let m = measure(body).unwrap();
     let (volume, area) = (800.0 - 0.25 * std::f64::consts::PI, 960.2);
     assert_eq!(m.faces, 8, "{:?}", imp.warnings);
