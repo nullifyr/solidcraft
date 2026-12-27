@@ -7,6 +7,8 @@
 //!   ending in a filled arrowhead. A frame on a size dimension sits by it with no leader.
 //! - A datum feature has a leader from the middle of its box's lower side to a filled triangle on
 //!   what it is, its base across the leader.
+//! - A datum feature on a size dimension has its triangle on the dimension line, at the point of it
+//!   nearest its box (#31806).
 //! - A lost reference loses only the leader: the frame or box stays where it is, and the drawing
 //!   check says why.
 
@@ -14,8 +16,9 @@ use std::collections::BTreeMap;
 
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::gdt::Controls;
-use solidcraft_feature_drawing::gdt_leader::{datum_triangle, foot_on_line};
+use solidcraft_doc::drawing::dimension::Status;
+use solidcraft_doc::drawing::gdt::{Controls, DatumFeature, FeatureFrame};
+use solidcraft_feature_drawing::gdt_leader::{datum_box_point, datum_triangle, foot_on_dimension, foot_on_line};
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::{self, DatumIdentifier, Style};
 use solidcraft_geom::paper::annotate::{ArrowShape, Leader, Terminator};
@@ -24,6 +27,7 @@ use solidcraft_kernel::api::record::Vec2;
 
 use super::marks::Mark;
 use crate::Session;
+use crate::drawing_dimension_paper::text_box;
 
 /// The lettering height of frames and datum boxes, in millimetres of paper: the drawing's text height
 /// (D27), so a frame is 7 mm high.
@@ -63,10 +67,23 @@ fn shifted(items: Vec<Item>, by: Vec2) -> Vec<Item> {
     super::moved(&Group { object: 0, kind: ObjectKind::FeatureFrame, items }, by).items
 }
 
+/// The dimension lines of each dimension drawn, by its id, in its view's paper millimetres as the
+/// marks are: where a datum feature on a dimension puts its triangle.
+pub(super) type DimensionLines = BTreeMap<u64, Vec<Vec<Vec2>>>;
+
 /// Where the leader of `controls` ends on view `view`'s paper, view-local: on a straight edge the
 /// point of it nearest `toward` (the box's centre), so the leader drops square to it; on a curved
-/// edge its middle; an outline's saved place; none for a dimension or a lost reference.
-fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Controls, toward: Vec2) -> Option<Vec2> {
+/// edge its middle; an outline's saved place; on a dimension with `dimension` lines the point of
+/// them nearest `toward`; an axis as the rim or outline it was picked by, while it is still a whole
+/// round hole's or boss's; none for a dimension without them or a lost reference.
+pub(super) fn leader_end(
+    s: &Session,
+    drawing: &Drawing,
+    frame: &ViewFrame,
+    controls: &Controls,
+    toward: Vec2,
+    dimension: Option<&[Vec<Vec2>]>,
+) -> Option<Vec2> {
     let point = |c: &Controls| s.doc.resolve_controls(&s.model, drawing, c).1.map(|p| frame.to_paper(p));
     match controls {
         Controls::Face { end, .. } => Some(Vec2::new(end[0], end[1])),
@@ -75,6 +92,14 @@ fn leader_end(s: &Session, drawing: &Drawing, frame: &ViewFrame, controls: &Cont
             let at = |t: f64| point(&Controls::Edge { edge: edge.clone(), along: Some(t) });
             // Kept off the edge's very ends, where it would read as pointing at the next face.
             Some(at(0.0).zip(at(1.0)).and_then(|(a, b)| foot_on_line(a, b, middle, toward, 0.05)).unwrap_or(middle))
+        }
+        Controls::Dimension(_) => foot_on_dimension(dimension?, toward),
+        // An axis whose hole or boss is no longer whole points at nothing (#35507).
+        Controls::Axis(_) => {
+            if !matches!(s.doc.resolve_controls(&s.model, drawing, controls).0, Status::Ok) {
+                return None;
+            }
+            leader_end(s, drawing, frame, &controls.surface(), toward, dimension)
         }
         _ => point(controls),
     }
@@ -94,18 +119,50 @@ fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
     }
 }
 
+/// Frame `f` laid out in `standard` with its numbers in `units`, and its box's lower-left corner on a
+/// view centred at `at`: where [`groups`] draws it and [`text_boxes`] reads its box.
+fn placed_frame(f: &FeatureFrame, standard: gdt::Standard, units: &str, at: Vec2) -> std::result::Result<(gdt::Layout, Vec2), String> {
+    // The drawing's rules, an axis's included, before the frame's own.
+    f.check(standard)?;
+    let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
+    Ok((layout, Vec2::new(f.at[0], f.at[1]) + at))
+}
+
+/// Datum feature `d` laid out in `standard`, and its box's lower-left corner on a view centred at
+/// `at` (its own `at` is the middle of the box's lower side), as [`placed_frame`] places a frame.
+fn placed_datum(d: &DatumFeature, standard: gdt::Standard, at: Vec2) -> std::result::Result<(gdt::Layout, Vec2), String> {
+    let label = DatumIdentifier { standard, letters: d.letters.clone() };
+    let layout = label.layout(Style { text_height_mm: TEXT_HEIGHT_MM }).map_err(|e| e.0.to_owned())?;
+    let foot = Vec2::new(d.at[0], d.at[1]) + at;
+    let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
+    Ok((layout, corner))
+}
+
+/// The box of every frame and datum feature in the views of `frames` that lays out, each with its
+/// kind, as [`crate::drawing_dimension_paper::Layout::text_boxes`] has a text's: what a centre style
+/// that breaks at text breaks centre marks and lines at. Their leaders are left out.
+pub(super) fn text_boxes(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<(ObjectKind, [Vec2; 4])> {
+    let standard = drawing.gdt_standard_in_use();
+    let units = s.doc.drawing_units(drawing);
+    let at = |view: u64| frames.get(&view).map(|(_, at)| *at);
+    let feature_frames =
+        drawing.feature_frames.iter().filter_map(|f| Some((ObjectKind::FeatureFrame, placed_frame(f, standard, units, at(f.view)?).ok()?)));
+    let datums = drawing.datum_features.iter().filter_map(|d| Some((ObjectKind::DatumFeature, placed_datum(d, standard, at(d.view)?).ok()?)));
+    let half = |layout: &gdt::Layout| layout.size_mm * 0.5;
+    feature_frames.chain(datums).map(|(kind, (layout, corner))| (kind, text_box(corner + half(&layout), Vec2::X, half(&layout)))).collect()
+}
+
 /// Every frame and datum feature in the views of `frames`, by kind then id.
-pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>) -> Vec<Mark> {
+pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>, dimensions: &DimensionLines) -> Vec<Mark> {
     let standard = drawing.gdt_standard_in_use();
     let units = s.doc.drawing_units(drawing);
     let mut out = Vec::new();
     for f in drawing.feature_frames.iter().filter(|f| frames.contains_key(&f.view)) {
         let Some((view, at)) = frames.get(&f.view) else { continue };
         let result = (|| -> std::result::Result<Vec<Item>, String> {
-            let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
-            let corner = Vec2::new(f.at[0], f.at[1]) + *at;
+            let (layout, corner) = placed_frame(f, standard, units, *at)?;
             let mut items = shifted(layout.items, corner);
-            if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at).map(|p| p + *at) {
+            if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at, None).map(|p| p + *at) {
                 let start = nearest_side(corner, corner + layout.size_mm, end);
                 let terminator = Terminator::Arrow { shape: ArrowShape::Filled, length_mm: ARROW_MM, angle: ARROW_ANGLE };
                 // A frame on top of what it controls takes no leader: one shorter than its arrowhead is refused.
@@ -120,14 +177,11 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
     for d in drawing.datum_features.iter().filter(|d| frames.contains_key(&d.view)) {
         let Some((view, at)) = frames.get(&d.view) else { continue };
         let result = (|| -> std::result::Result<Vec<Item>, String> {
-            let label = DatumIdentifier { standard, letters: d.letters.clone() };
-            let layout = label.layout(Style { text_height_mm: TEXT_HEIGHT_MM }).map_err(|e| e.0.to_owned())?;
-            // `at` is the middle of the box's lower side.
-            let foot = Vec2::new(d.at[0], d.at[1]) + *at;
-            let corner = foot - Vec2::new(layout.size_mm.x / 2.0, 0.0);
+            let (layout, corner) = placed_datum(d, standard, *at)?;
             let mut items = shifted(layout.items, corner);
-            if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at).map(|p| p + *at) {
-                let start = nearest_side(corner, corner + layout.size_mm, end);
+            let lines = d.controls.dimension().and_then(|id| dimensions.get(&id)).map(Vec::as_slice);
+            if let Some(end) = leader_end(s, drawing, view, &d.controls, corner + layout.size_mm * 0.5 - *at, lines).map(|p| p + *at) {
+                let start = datum_box_point(corner, corner + layout.size_mm, end, nearest_side(corner, corner + layout.size_mm, end), TRIANGLE_MM);
                 items.extend(datum_triangle(end, start, TRIANGLE_MM, LEADER_MM).into_iter().flatten());
             }
             Ok(items)
@@ -139,8 +193,8 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
 
 fn mark(object: u64, view: u64, kind: ObjectKind, result: std::result::Result<Vec<Item>, String>) -> Mark {
     match result {
-        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None },
-        Err(why) => Mark { object, view, kind, group: None, why: Some(why) },
+        Ok(items) => Mark { object, view, kind, group: Some(Group { object, kind, items }), why: None, fonts: Vec::new(), pending: false, rim: None },
+        Err(why) => Mark { object, view, kind, group: None, why: Some(why), fonts: Vec::new(), pending: false, rim: None },
     }
 }
 
