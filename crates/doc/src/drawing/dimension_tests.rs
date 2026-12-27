@@ -2416,3 +2416,36 @@ fn an_angles_line_saves_an_edge_bare_and_an_axis_by_its_face() {
     let long = ModelFace { body: "B".into(), origin_feature: 1, name: "F".repeat(MAX_REFERENCE_NAME_BYTES + 1), path: Vec::new() };
     assert!(check_arm(&AngleArm::axis(long)).is_err());
 }
+
+#[test]
+fn asme_tolerances_and_limits_keep_their_decimal_places() {
+    let (mut drawing, [_, length, angle]) = measured();
+    drawing.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    let number = drawing.dimension_number_format("mm");
+    let shown = |id, kind, value, tolerance| {
+        let mut d = drawing.dimension(id).unwrap().clone();
+        d.tolerance = Some(tolerance);
+        let nominal = profiled_label(kind, value, "mm", d.decimals, LengthFormat::Decimal, number);
+        let m = Measured { value, foreshortened: false };
+        resolve_display(&d, Some(m), Some(kind), Some(&nominal), "mm", LengthFormat::Decimal, number).0.unwrap()
+    };
+    let symmetric = |amount| DimensionTolerance::PlusMinus { plus: amount, minus: amount };
+    assert_eq!(shown(length, LabelKind::Length, 62.5, symmetric(0.5)), "62.5 ±0.50");
+    let limits = DimensionTolerance::Limits { upper: 63.0, lower: 62.0 };
+    assert_eq!(shown(length, LabelKind::Length, 62.5, limits), "63.00/62.00");
+    assert_eq!(shown(angle, LabelKind::Angle, 82.5_f64.to_radians(), symmetric(0.5_f64.to_radians())), "82.50° ±0.50°");
+}
+
+#[test]
+fn a_saved_comma_profile_marks_angle_deviations_and_preserves_literal_text() {
+    let (mut drawing, [_, _, angle]) = measured();
+    drawing.drafting_profile = crate::drafting_profile::DraftingProfile::library().into_iter().find(|p| p.id == "iso_129_1");
+    let mut dimension = drawing.dimension(angle).unwrap().clone();
+    dimension.override_text = Some("Ref. {value}".into());
+    dimension.tolerance = Some(DimensionTolerance::PlusMinus { plus: 0.5_f64.to_radians(), minus: 0.25_f64.to_radians() });
+    let angle = Measured { value: 82.5_f64.to_radians(), foreshortened: false };
+    let number = drawing.dimension_number_format("mm");
+    let nominal = profiled_label(LabelKind::Angle, angle.value, "mm", 2, LengthFormat::Decimal, number);
+    let (text, _, _) = resolve_display(&dimension, Some(angle), Some(LabelKind::Angle), Some(&nominal), "mm", LengthFormat::Decimal, number);
+    assert_eq!(text.as_deref(), Some("Ref. 82,50° +0,50°/−0,25°"));
+}

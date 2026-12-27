@@ -59,8 +59,12 @@ const SIZES: [(PaperSize, &str); 5] =
 
 /// The general tolerances a part's built-ins carry.
 pub const PART_NOTE: &str = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm.";
+/// The general tolerances a part's ISO decimal-comma built-ins carry.
+pub const PART_NOTE_COMMA: &str = "Unless stated: linear ±0,2 mm, angles ±0,5°. Break sharp edges 0,2 mm.";
 /// The general tolerances an assembly's built-ins carry.
 pub const ASSEMBLY_NOTE: &str = "Unless stated: positions ±0.5 mm, angles ±1°. Part tolerances: part drawings.";
+/// The general tolerances an assembly's ISO decimal-comma built-ins carry.
+pub const ASSEMBLY_NOTE_COMMA: &str = "Unless stated: positions ±0,5 mm, angles ±1°. Part tolerances: part drawings.";
 /// The title block cell the notes are typed over.
 const TOLERANCES_CELL: &str = "general_tolerances";
 /// What a part's built-ins and an assembly's call their document, typed over the block's type cell.
@@ -120,7 +124,8 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
     // Allocate in record order, starting with the drawing and its sheets as for a built-in.
     let ids: BTreeMap<_, _> = template.object_ids().map(|old| Ok((old, id_source.next(&in_use)?))).collect::<Result<_>>()?;
     let fresh = |id: u64| ids.get(&id).copied().ok_or_else(|| DocError::Invalid(format!("the template has no object {}", ids::encode(id))));
-    let mut drawing = Drawing { id: fresh(template.id)?, name: name.into(), ..template.clone() };
+    // A new drawing inherits an explicit profile, but not the old drawing's implicit decimal point.
+    let mut drawing = Drawing { id: fresh(template.id)?, name: name.into(), keep_iso_point: false, ..template.clone() };
     if drawing.newer_file.is_none() {
         drawing.format = DRAWING.format_string(DRAWING.current());
         drawing.format_pending = DRAWING.pending_names();
@@ -495,6 +500,23 @@ pub fn built_in(name: &str) -> Option<Result<Drawing>> {
     let (note, kind) = if assembly { (ASSEMBLY_NOTE, ASSEMBLY_TYPE) } else { (PART_NOTE, PART_TYPE) };
     // Every size lies flat, A4 too: a sheet stands upright only when Portrait is chosen (#21676).
     Some(made(&title, drawing_sheet::Sheet::standard(size, Orientation::Landscape), note, kind))
+}
+
+/// Matches a new built-in drawing's general-tolerance note to its decimal mark once paper and
+/// projection are set. Once copied into the sheet these notes are ordinary text, including when
+/// opening a drawing or a saved template.
+pub fn set_built_in_tolerance_note(d: &mut Drawing, name: &str) {
+    let Some(assembly) = assembly(name) else { return };
+    let comma = d.drafting_profile().number.marker == crate::display_units::DecimalMarker::Comma;
+    let note = match (assembly, comma) {
+        (false, false) => PART_NOTE,
+        (false, true) => PART_NOTE_COMMA,
+        (true, false) => ASSEMBLY_NOTE,
+        (true, true) => ASSEMBLY_NOTE_COMMA,
+    };
+    if let Some(sheet) = d.sheets.first_mut() {
+        Arc::make_mut(sheet).title_block_overrides.insert(TOLERANCES_CELL.into(), note.into());
+    }
 }
 
 /// One sheet of `paper` with the ISO border and the built-in title block, `note` typed over its

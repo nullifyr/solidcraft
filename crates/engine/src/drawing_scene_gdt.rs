@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcraft_doc::display_units::unit_scale;
+use solidcraft_doc::display_units::{DecimalMarker, unit_scale};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::gdt::{Controls, DatumFeature, FeatureFrame};
@@ -59,8 +59,16 @@ pub fn frame_items(frame: &gdt::Frame) -> gdt::Result<gdt::Layout> {
 /// height are kept in millimetres, and a sheet writes them in the units its dimensions read in. The
 /// sheet and the tool's preview of a frame on it both draw it so.
 pub fn frame_items_in(frame: &gdt::Frame, units: &str) -> gdt::Result<gdt::Layout> {
+    frame_items_with_marker(frame, units, DecimalMarker::Point)
+}
+
+/// A sheet and its preview use the same marker for the tolerance and any projected height.
+pub fn frame_items_with_marker(frame: &gdt::Frame, units: &str, marker: DecimalMarker) -> gdt::Result<gdt::Layout> {
     let (per_mm, _) = unit_scale(units);
-    frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, |value| tolerance_text(value * per_mm))
+    frame.layout(Style { text_height_mm: TEXT_HEIGHT_MM }, |value| {
+        let (text, read) = tolerance_text(value * per_mm)?;
+        Ok((marker.apply(text), read))
+    })
 }
 
 fn shifted(items: Vec<Item>, by: Vec2) -> Vec<Item> {
@@ -119,12 +127,13 @@ fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
     }
 }
 
-/// Frame `f` laid out in `standard` with its numbers in `units`, and its box's lower-left corner on a
+/// Frame `f` laid out on `drawing` with its numbers in `units`, and its box's lower-left corner on a
 /// view centred at `at`: where [`groups`] draws it and [`text_boxes`] reads its box.
-fn placed_frame(f: &FeatureFrame, standard: gdt::Standard, units: &str, at: Vec2) -> std::result::Result<(gdt::Layout, Vec2), String> {
+fn placed_frame(f: &FeatureFrame, drawing: &Drawing, units: &str, at: Vec2) -> std::result::Result<(gdt::Layout, Vec2), String> {
     // The drawing's rules, an axis's included, before the frame's own.
+    let standard = drawing.gdt_standard_in_use();
     f.check(standard)?;
-    let layout = frame_items_in(&f.frame(standard), units).map_err(|e| e.0.to_owned())?;
+    let layout = frame_items_with_marker(&f.frame(standard), units, drawing.drafting_profile().number.marker).map_err(|e| e.0.to_owned())?;
     Ok((layout, Vec2::new(f.at[0], f.at[1]) + at))
 }
 
@@ -146,7 +155,7 @@ pub(super) fn text_boxes(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, 
     let units = s.doc.drawing_units(drawing);
     let at = |view: u64| frames.get(&view).map(|(_, at)| *at);
     let feature_frames =
-        drawing.feature_frames.iter().filter_map(|f| Some((ObjectKind::FeatureFrame, placed_frame(f, standard, units, at(f.view)?).ok()?)));
+        drawing.feature_frames.iter().filter_map(|f| Some((ObjectKind::FeatureFrame, placed_frame(f, drawing, units, at(f.view)?).ok()?)));
     let datums = drawing.datum_features.iter().filter_map(|d| Some((ObjectKind::DatumFeature, placed_datum(d, standard, at(d.view)?).ok()?)));
     let half = |layout: &gdt::Layout| layout.size_mm * 0.5;
     feature_frames.chain(datums).map(|(kind, (layout, corner))| (kind, text_box(corner + half(&layout), Vec2::X, half(&layout)))).collect()
@@ -160,7 +169,7 @@ pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (Vie
     for f in drawing.feature_frames.iter().filter(|f| frames.contains_key(&f.view)) {
         let Some((view, at)) = frames.get(&f.view) else { continue };
         let result = (|| -> std::result::Result<Vec<Item>, String> {
-            let (layout, corner) = placed_frame(f, standard, units, *at)?;
+            let (layout, corner) = placed_frame(f, drawing, units, *at)?;
             let mut items = shifted(layout.items, corner);
             if let Some(end) = leader_end(s, drawing, view, &f.controls, corner + layout.size_mm * 0.5 - *at, None).map(|p| p + *at) {
                 let start = nearest_side(corner, corner + layout.size_mm, end);

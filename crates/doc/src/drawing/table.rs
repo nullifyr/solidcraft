@@ -23,7 +23,7 @@ use super::by_id::Record;
 use super::{Drawing, SheetComponent, require};
 use crate::assembly::BomType;
 use crate::bom::{self, Bom, Group, Mass, Quantity, Request, View};
-use crate::display_units::{NumberFormat, format_length, format_number};
+use crate::display_units::{DecimalMarker, NumberFormat, format_length, format_number};
 use crate::{DocError, Result, ids};
 
 /// The most tables a drawing may have.
@@ -155,6 +155,12 @@ impl PartsList {
     /// `hardware` (what [`bom::Tree::press_in_hardware`] counts in the parts listed): a purchased
     /// part named by its kind and thread, with the catalogue part id as its part number.
     pub fn rows_with(&self, list: &Bom, units: &str, hardware: &[bom::HardwareCount]) -> Vec<table::Row> {
+        self.rows_for_marker(list, units, hardware, DecimalMarker::Point)
+    }
+
+    /// The sheet's generated quantities and masses use its marker. Row keys and properties
+    /// are identifiers and free text, even when they contain dots.
+    pub fn rows_for_marker(&self, list: &Bom, units: &str, hardware: &[bom::HardwareCount], marker: DecimalMarker) -> Vec<table::Row> {
         let row = |(item, row): (Vec<u32>, &bom::Row)| {
             // Free properties first, so that none takes the place of a value below.
             let mut fields = row.properties.clone();
@@ -180,17 +186,17 @@ impl PartsList {
             let quantity = match row.each_quantity.unwrap_or(row.quantity) {
                 Quantity::Count => Some(row.each.to_string()),
                 Quantity::Pieces(n) => Some(n.to_string()),
-                Quantity::Length(mm) => Some(format_length(mm, units, 2)),
+                Quantity::Length(mm) => Some(marker.apply(format_length(mm, units, 2))),
                 Quantity::Unknown(_) => None,
             };
-            let values = [("quantity", quantity), ("mass", self.mass.text(row.mass))];
+            let values = [("quantity", quantity), ("mass", self.mass.text(row.mass, marker))];
             fields.extend(values.into_iter().filter_map(|(key, value)| Some((key.to_string(), value?))));
             let kind = if row.assembly { table::RowKind::Assembly } else { table::RowKind::Part };
             table::Row { key: row.key.text(), kind, purchased: row.bom_type == BomType::Purchased, fields }
         };
         let mut rows: Vec<table::Row> = list.rows_deep().into_iter().map(row).collect();
         if self.hardware {
-            rows.extend(hardware.iter().map(hardware_row));
+            rows.extend(hardware.iter().map(|h| hardware_row(h, marker)));
         }
         rows
     }
@@ -198,7 +204,7 @@ impl PartsList {
 
 /// The row of one kind of press-in hardware: its key is stable (`hardware:nut.m5`, a length after a
 /// colon in millimetres), so a row's overrides stay with it.
-fn hardware_row(h: &bom::HardwareCount) -> table::Row {
+fn hardware_row(h: &bom::HardwareCount, marker: DecimalMarker) -> table::Row {
     use crate::hardware_catalog::HardwareKind;
     let shown = match h.kind {
         HardwareKind::Nut => "Self-clinching nut",
@@ -210,7 +216,7 @@ fn hardware_row(h: &bom::HardwareCount) -> table::Row {
     let description = match length {
         // The catalogue size is part of the metric designation (M4 × 10 mm), so it reads as the
         // nominal millimetres whatever the drawing's units, with no trailing zeros.
-        Some(mm) => format!("{} \u{d7} {} mm", h.thread, (mm * 1000.0).round() / 1000.0),
+        Some(mm) => format!("{} \u{d7} {} mm", h.thread, marker.apply(((mm * 1000.0).round() / 1000.0).to_string())),
         None => h.thread.clone(),
     };
     let key = match length {
@@ -231,14 +237,14 @@ fn hardware_row(h: &bom::HardwareCount) -> table::Row {
 
 impl MassFormat {
     /// A mass as this format shows it, without its unit: the column's heading says that.
-    fn text(self, mass: Mass) -> Option<String> {
+    fn text(self, mass: Mass, marker: DecimalMarker) -> Option<String> {
         let Mass::Grams(grams) = mass else { return None };
         let in_grams = match self.unit {
             MassUnit::G => 1.0,
             MassUnit::Kg => 1000.0,
             MassUnit::Lb => 453.592_37,
         };
-        format_number(grams / in_grams, self.decimals, &NumberFormat::default()).ok().map(|shown| shown.text)
+        format_number(grams / in_grams, self.decimals, &NumberFormat { marker, ..NumberFormat::default() }).ok().map(|shown| shown.text)
     }
 }
 

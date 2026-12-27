@@ -5486,7 +5486,7 @@ fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView>
         Some(last)
             if !last.pending
                 && !pending
-                && (inputs.welds.is_empty() || last.lettering == lettering)
+                && ((inputs.welds.is_empty() && inputs.frames.is_empty()) || last.lettering == lettering)
                 && last.inputs == inputs
                 && last.cells == cells
                 && last.text.faces() == text.faces()

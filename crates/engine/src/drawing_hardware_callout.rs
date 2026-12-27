@@ -20,7 +20,8 @@ pub(crate) fn style(s: &Session, d: &Drawing) -> TextStyle {
         Units::Fixed { unit } => unit.clone(),
         _ => expr::length_unit_or_mm(&s.doc.units).to_string(),
     };
-    TextStyle { units, decimals: DEFAULT_DECIMALS, language: d.language.clone(), count: Default::default() }
+    let marker = d.drafting_profile().number.marker;
+    TextStyle { units, marker, decimals: DEFAULT_DECIMALS, language: d.language.clone(), count: Default::default() }
 }
 
 /// What `note` says now when it reads a hardware hole that is still there, in the drawing's fixed unit

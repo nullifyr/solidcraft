@@ -11815,6 +11815,34 @@ fn a_view_wholly_in_a_dash_gap_keeps_its_empty_view_selection_fallback() {
     assert!(!marks.draws(1, ObjectKind::View), "no visible dash: selection still uses the view box");
 }
 
+#[test]
+fn choosing_iso_again_releases_an_older_drawings_decimal_point() {
+    let (mut h, _) = plate_sheet();
+    h.app.run("drawing.gdt.standard", json!({"standard": "iso"})).unwrap();
+    h.app
+        .session
+        .edit_drawing("drawing.gdt.standard", |d| {
+            d.keep_iso_point = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+    h.frames(4);
+    let profile = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().drafting_profile().id.clone();
+    let choose_iso = |h: &mut Harness| {
+        crate::test_support::click(h, "drawing:gdt:standard");
+        crate::test_support::click(h, "drawing:gdt:standard:iso");
+    };
+    assert_eq!(profile(&h), "iso_decimal_point");
+    choose_iso(&mut h);
+    assert_eq!(profile(&h), "iso_129_1");
+    let steps = h.app.session.undo.len();
+    choose_iso(&mut h);
+    assert_eq!(h.app.session.undo.len(), steps);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(profile(&h), "iso_decimal_point");
+}
+
 /// #36403: a drawing saved with ASME by 0.69.0 keeps its old border. Choosing ASME again in the
 /// frame tool's panel gives its sheets ASME's zones; once they have them, the same choice changes
 /// nothing.

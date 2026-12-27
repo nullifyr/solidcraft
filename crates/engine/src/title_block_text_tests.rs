@@ -372,7 +372,8 @@ fn inspect_cell_on(s: &mut Session, sheet_idx: usize, name: &str) -> String {
 fn paper_cell_runs_on(s: &Session, sheet_idx: usize, name: &str) -> String {
     let d = s.drawing("test").unwrap();
     let sheet = &d.sheets[sheet_idx];
-    let layout = sheet.title_block_layout().unwrap().unwrap();
+    // The profile can move the border and the title block with it.
+    let layout = d.sheet_title_block_layout(sheet).unwrap().unwrap();
     let (cell, cell_layout) = sheet.title_block.as_ref().unwrap().cells.iter().zip(layout.cells).find(|(c, _)| c.name == name).unwrap();
     let value_box = cell_layout.value_box;
     let solidcraft_geom::title_block::CellKind::Text(text) = &cell.kind else {
@@ -705,5 +706,15 @@ fn a_label_too_wide_for_its_cell_stays_inside_it() {
             None => assert!(label.text.starts_with("Lang") && label.text.ends_with(ELLIPSIS), "{}", label.text),
         }
         assert_eq!(notes(&mut s, name), said, "{name}");
+    }
+}
+
+#[test]
+fn a_drawing_profile_sets_the_mass_marker_in_the_title_block() {
+    let (mut s, _) = mass_drawing(100.0, 10.0, 10.0, Some("PLA"));
+    for (profile, expected) in [("iso_129_1", "0,01 kg"), ("asme_y14_5", "0.01 kg")] {
+        run(&mut s, "drawing.set", json!({"profile": profile}));
+        assert_eq!(inspect_cell_on(&mut s, 0, "mass"), expected);
+        assert_eq!(paper_cell_runs_on(&s, 0, "mass"), expected);
     }
 }

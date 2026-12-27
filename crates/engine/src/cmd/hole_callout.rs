@@ -47,7 +47,8 @@ fn callout(s: &mut Session, p: &Value) -> Result<Value> {
         (None, _) => expr::length_unit_or_mm(&s.doc.units).to_string(),
     };
     let language = request.language.or_else(|| drawing.map(|d| d.language.clone())).unwrap_or_else(|| "en".to_string());
-    let style = TextStyle { units, decimals: request.decimals.map_or(DEFAULT_DECIMALS, |d| d.0), language, count: request.count.into() };
+    let marker = drawing.map_or(solidcraft_doc::display_units::DecimalMarker::Point, |d| d.drafting_profile().number.marker);
+    let style = TextStyle { units, marker, decimals: request.decimals.map_or(DEFAULT_DECIMALS, |d| d.0), language, count: request.count.into() };
     style.validate().map_err(|e| bad(CMD, e.to_string()))?;
     let hole = HoleRef { feature: request.feature.0, point: request.point };
     let resolution = hole_callout::resolve(&s.doc, &s.model, &hole).map_err(|e| bad(CMD, e.to_string()))?;

@@ -26,6 +26,23 @@ fn note(d: &Drawing) -> Option<&str> {
     d.sheets[0].title_block_overrides.get("general_tolerances").map(String::as_str)
 }
 
+#[test]
+fn a_new_drawing_from_an_older_template_keeps_its_text_but_releases_the_implicit_point() {
+    let mut template = made("iso-a3-part");
+    template.projection = Projection::First;
+    let old_note = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm.";
+    Arc::make_mut(&mut template.sheets[0]).title_block_overrides.insert(TOLERANCES_CELL.into(), old_note.into());
+    let mut old = serde_json::to_value(&template).unwrap();
+    old["format"] = serde_json::json!("solidcraft-drawing/35");
+    old.as_object_mut().unwrap().remove("format_pending");
+    let saved = read(&old.to_string()).unwrap();
+    assert_eq!(saved.drafting_profile().id, "iso_decimal_point");
+    assert_eq!(note(&saved), Some(old_note));
+    let new = instantiate(&saved, "Plate", &BTreeSet::new(), &mut IdSource::seeded(1)).unwrap();
+    assert_eq!(new.drafting_profile().id, "iso_129_1");
+    assert_eq!(note(&new), Some(old_note));
+}
+
 /// Every built-in is a template on its ISO paper, lying flat (A4 too), with the ISO border
 /// and the built-in title block, a part's with the part note typed over its general tolerances and
 /// an assembly's with the assembly note, the same bytes each time it is made. Each size comes as

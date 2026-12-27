@@ -7174,6 +7174,8 @@ fn a_domes_tip_on_its_axis_is_a_corner() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "Prof", "axis": "Z"}));
     run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first"}));
+    // Keep this section and its reopened copy on the decimal-point profile.
+    run(&mut s, "drawing.set", json!({"profile": "iso_decimal_point"}));
     let (drawing, sheet) = {
         let d = s.drawing("test").unwrap();
         (d.id, ids::encode(d.sheets[0].id))
@@ -9030,4 +9032,39 @@ fn iso_dimensions_use_a_decimal_comma() {
     let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
     let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
     assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "22,50"), "{group}");
+}
+
+#[test]
+fn drawing_tolerances_follow_the_standard_in_command_text_and_on_paper() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 62.5, "width": 20, "height": 10, "body_name": "Box"}));
+    run(&mut s, "drawing.create", json!({"units": "mm", "projection": "first"}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 100]}));
+    let added = run(&mut s, ADD, json!({"view": view["view"], "kind": {"overall": {"body": "Box"}}, "decimals": 2}));
+    let dimension = &added["dimension"];
+    let id = ids::decode(dimension.as_str().unwrap()).unwrap();
+    for (standard, nominal, symmetric, upper, lower, high, low) in [
+        (None, "62,50", "62,50 ±0,05", "+0,10", "−0,05", "62,60", "62,45"),
+        (Some("asme"), "62.5", "62.5 ±0.05", "+0.10", "−0.05", "62.60", "62.45"),
+        (Some("iso"), "62,50", "62,50 ±0,05", "+0,10", "−0,05", "62,60", "62,45"),
+    ] {
+        if let Some(standard) = standard {
+            if standard == "iso" {
+                run(&mut s, "drawing.set", json!({"projection": "third"}));
+            }
+            run(&mut s, "drawing.gdt.standard", json!({"standard": standard}));
+        }
+        for (tolerance, expected, labels) in [
+            (json!({"plus": 0.05, "minus": 0.05}), symmetric.to_owned(), vec![symmetric]),
+            (json!({"plus": 0.10, "minus": 0.05}), format!("{nominal} {upper}/{lower}"), vec![nominal, upper, lower]),
+            (json!({"upper": 62.60, "lower": 62.45}), format!("{high}/{low}"), vec![high, low]),
+        ] {
+            edit(&mut s, dimension, json!({"tolerance": tolerance}));
+            reads(&run(&mut s, INSPECT, json!({"dimension": dimension})), 62.5, &expected);
+            let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+            let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
+            let texts: Vec<_> = group["items"].as_array().unwrap().iter().filter_map(|item| item["text"].as_str()).collect();
+            assert_eq!(texts, labels, "{standard:?} {tolerance}");
+        }
+    }
 }

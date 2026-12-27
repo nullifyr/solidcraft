@@ -3132,7 +3132,7 @@ impl<'a> Lookup<'a> {
         view: &ResolvedView,
         units: &str,
         format: LengthFormat,
-        number: NumberFormat,
+        number_format: NumberFormat,
     ) -> Resolved {
         let (status, found) = match self.measure(drawing, d, view) {
             // A text that shows the measured number follows the model, as a plain dimension does:
@@ -3144,10 +3144,10 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
-        let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
+        let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number_format);
+        let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number_format));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format, number_format);
         Resolved {
             status,
             text: text.map(|text| in_role(d.role, text)),
@@ -4882,6 +4882,7 @@ fn resolve_display(
     number: Option<&str>,
     units: &str,
     format: LengthFormat,
+    number_format: NumberFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
     let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
@@ -4900,6 +4901,14 @@ fn resolve_display(
         Some(tpl) => text_shown(tpl, Some(core)),
         None => core.to_string(),
     };
+    let style = |upper: f64, lower: f64| DimensionStyle {
+        unit: unit.into(),
+        // Tolerances and limits keep their own precision, even when an ASME nominal drops zeros.
+        number: NumberFormat { marker: number_format.marker, ..NumberFormat::default() },
+        decimals: d.decimals,
+        tolerance_decimals: d.decimals.max(needed_decimals(upper * display_scale)).max(needed_decimals(lower * display_scale)).min(MAX_DECIMALS),
+        repeat: Repeat::Times,
+    };
     let mut warnings = Vec::new();
     match tol {
         DimensionTolerance::Fit { fit } => {
@@ -4907,14 +4916,7 @@ fn resolve_display(
             (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
         }
         DimensionTolerance::PlusMinus { plus, minus } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*plus * display_scale)).max(needed_decimals(*minus * display_scale)).min(MAX_DECIMALS);
-            let style = DimensionStyle {
-                unit: unit.into(),
-                number: NumberFormat::default(),
-                decimals: d.decimals,
-                tolerance_decimals: tol_decimals,
-                repeat: Repeat::Times,
-            };
+            let style = style(*plus, *minus);
             let tol_enum = if is_symmetric(*plus, *minus) {
                 Tolerance::Symmetric { deviation: *plus }
             } else {
@@ -4973,14 +4975,7 @@ fn resolve_display(
             }
         }
         DimensionTolerance::Limits { upper, lower } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*upper * display_scale)).max(needed_decimals(*lower * display_scale)).min(MAX_DECIMALS);
-            let style = DimensionStyle {
-                unit: unit.into(),
-                number: NumberFormat::default(),
-                decimals: d.decimals,
-                tolerance_decimals: tol_decimals,
-                repeat: Repeat::Times,
-            };
+            let style = style(*upper, *lower);
             let Ok((upper_str, lower_str)) = format_limits_pair(*upper, *lower, expr_kind, &style) else {
                 return (plain_fallback(), None, warnings);
             };

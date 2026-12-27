@@ -112,7 +112,7 @@ pub fn text(h: &Hardware, style: &TextStyle) -> Result<Vec<String>> {
         Some(mm) => {
             let whole = style.units == "mm" && (mm - mm.round()).abs() < 1e-9;
             let decimals = if whole { 0 } else { style.decimals };
-            format!(" × {}", display_units::length_number(mm, &style.units, decimals))
+            format!(" × {}", style.marker.apply(display_units::length_number(mm, &style.units, decimals)))
         }
         None => String::new(),
     };
@@ -140,7 +140,7 @@ mod tests {
     use super::*;
 
     fn style() -> TextStyle {
-        TextStyle { units: "mm".into(), decimals: 2, language: "en".into(), count: Default::default() }
+        TextStyle { units: "mm".into(), decimals: 2, marker: display_units::DecimalMarker::Point, language: "en".into(), count: Default::default() }
     }
 
     fn hardware(kind: HardwareKind, length: Option<f64>, count: usize) -> Hardware {

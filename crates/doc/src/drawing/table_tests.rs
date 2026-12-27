@@ -378,3 +378,15 @@ fn the_tables_cap_holds() {
     d.tables.reverse();
     assert!(d.validate().unwrap_err().to_string().contains("by id"));
 }
+
+#[test]
+fn a_parts_list_marks_generated_numbers_only() {
+    let mut row = bom_row(7, 3, 1);
+    row.part_number = "B.1".into();
+    row.quantity = Quantity::Length(12.5);
+    row.mass = Mass::Grams(1250.0);
+    let rows = parts_list(MassFormat::default()).rows_for_marker(&bom_of(vec![row]), "mm", &[], DecimalMarker::Comma);
+    assert_eq!(rows[0].fields["quantity"], "12,50 mm");
+    assert_eq!(rows[0].fields["mass"], "1,25");
+    assert_eq!(rows[0].fields["part_number"], "B.1");
+}

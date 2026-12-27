@@ -213,6 +213,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(projection) = request.projection {
         d.projection = projection;
     }
+    if !request.omit_first_sheet_title_block {
+        template::set_built_in_tolerance_note(&mut d, from);
+    }
     if let Some(LineGroupParam(group)) = request.line_group {
         d.line_group = group;
     }

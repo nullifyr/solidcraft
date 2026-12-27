@@ -19,6 +19,7 @@
 use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
+use solidcraft_engine::doc::display_units::DecimalMarker;
 use solidcraft_engine::doc::drawing::dimension::{EdgePick, Reference, Status};
 use solidcraft_engine::doc::drawing::gdt::{Controls, axis_takes, choices};
 use solidcraft_engine::doc::ids;
@@ -287,11 +288,6 @@ fn standard_of(app: &SolveApp) -> Standard {
     app.session.drawing("drawing.inspect").map(|d| d.gdt_standard_in_use()).unwrap_or(Standard::AsmeY14_5_2018)
 }
 
-/// The open drawing's length unit, which a frame on its sheet writes its numbers in.
-fn units_of(app: &SolveApp) -> String {
-    app.session.drawing("drawing.inspect").map(|d| app.session.doc.drawing_units(d).to_owned()).unwrap_or_else(|_| "mm".to_owned())
-}
-
 /// Paints `layout` in `rect`, fitted and centred, in `ink`: #7362's strokes for a picker's symbol.
 pub(crate) fn paint_layout(painter: &egui::Painter, rect: egui::Rect, layout: &gdt::Layout, ink: egui::Color32) {
     let size = layout.size_mm;
@@ -480,11 +476,12 @@ pub(crate) fn on_sheet(
         }
         return;
     }
-    let standard = standard_of(app);
-    let units = units_of(app);
-    let centre = |app: &SolveApp, view: u64| app.session.drawing("drawing.inspect").ok().and_then(|d| d.view_centre(view).ok());
+    let Ok(drawing) = app.session.drawing("drawing.inspect") else { return };
+    let standard = drawing.gdt_standard_in_use();
+    let units = app.session.doc.drawing_units(drawing);
+    let marker = drawing.drafting_profile().number.marker;
     let Some(view) = draft.view else { return };
-    let Some(view_centre) = centre(app, view) else { return };
+    let Ok(view_centre) = drawing.view_centre(view) else { return };
     let placing = draft.placing();
     let place = match (placing, point, draft.at) {
         (true, Some(p), _) => Some(p - view_centre),
@@ -494,7 +491,7 @@ pub(crate) fn on_sheet(
     let Some(local) = place else { return };
     // A frame's place is its lower-left corner and the pointer holds its left middle.
     let local = if placing && draft.kind == Kind::Frame { local - Vec2::new(0.0, drawing_scene::gdt::TEXT_HEIGHT_MM) } else { local };
-    if let Some(group) = preview(draft, standard, &units, view_centre + local) {
+    if let Some(group) = preview(draft, standard, units, marker, view_centre + local) {
         let scene = Scene { size_mm: Vec2::new(5000.0, 5000.0), groups: vec![group], fonts: Vec::new(), clips: Vec::new() };
         at.paint_preview(painter, &Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM), Vec2::ZERO, Tokens::get().accent);
     }
@@ -509,10 +506,10 @@ pub(crate) fn on_sheet(
 
 /// The draft as the sheet will draw it, with its corner at `corner` on paper: the frame or datum
 /// box, its numbers in `units`, and the leader to the pick while it is a new pick.
-fn preview(draft: &Draft, standard: Standard, units: &str, corner: Vec2) -> Option<Group> {
+fn preview(draft: &Draft, standard: Standard, units: &str, marker: DecimalMarker, corner: Vec2) -> Option<Group> {
     let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
     let layout = match draft.kind {
-        Kind::Frame => drawing_scene::gdt::frame_items_in(&draft.frame(standard).ok()?, units).ok()?,
+        Kind::Frame => drawing_scene::gdt::frame_items_with_marker(&draft.frame(standard).ok()?, units, marker).ok()?,
         Kind::Datum => gdt::DatumIdentifier { standard, letters: draft.letters.clone() }.layout(style).ok()?,
     };
     let corner = match draft.kind {
@@ -570,8 +567,8 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         Kind::Frame => None,
     };
     let naming = own.as_ref().map_or(0, |old| app.session.drawing("drawing.inspect").map(|d| d.frames_naming(old).len()).unwrap_or(0));
-    let old_zones = app.session.drawing("drawing.inspect").is_ok_and(|d| d.keeps_saved_zones());
-    let given = Given { standard, letters: &letters, own, naming, on_model: false, old_zones };
+    let reapply_standard = app.session.drawing("drawing.inspect").is_ok_and(|d| d.keep_iso_point || d.keeps_saved_zones());
+    let given = Given { standard, letters: &letters, own, naming, on_model: false, reapply_standard };
     let mut action = None;
     let mut chosen = None;
     super::inset(ui, |ui| {
@@ -636,9 +633,8 @@ pub struct Given<'a> {
     pub(crate) naming: usize,
     /// On the model, not on a drawing: the words say so.
     pub(crate) on_model: bool,
-    /// A sheet keeps the border it was saved with before the standard's zones: choosing the same
-    /// standard again gives it the zones.
-    pub(crate) old_zones: bool,
+    /// Choosing the same standard again releases an older drawing's saved zones or decimal point.
+    pub(crate) reapply_standard: bool,
 }
 
 /// The fields of a frame (type, tolerance, modifiers, datums) or a datum (its letters), then the
@@ -649,7 +645,7 @@ pub(crate) fn fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) ->
         Kind::Frame => frame_fields(ui, draft, given),
         Kind::Datum => datum_fields(ui, draft, given),
     }
-    let chosen = standard_field(ui, given.standard, given.old_zones);
+    let chosen = standard_field(ui, given.standard, given.reapply_standard);
     if let Some(problem) = draft.problem(given.standard) {
         ui_kit::text(ui, &problem, ui_kit::Text::Error("drawing_gdt_problem"));
     }

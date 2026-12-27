@@ -1397,7 +1397,11 @@ impl Drawing {
         let label = view.label.as_ref().filter(|label| label.shown)?;
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
-        let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
+        let marker = self.drafting_profile().number.marker;
+        let turn = view.shows_turn().then(|| {
+            let degrees = format!("{:.2}", view.rotation);
+            format!("{}°", marker.apply(degrees.trim_end_matches('0').trim_end_matches('.').into()))
+        });
         let letter = label.show_letter.then(|| view.called()).flatten();
         let lines: Vec<String> = [
             match (letter, turn) {
@@ -1406,7 +1410,7 @@ impl Drawing {
             },
             // The label's own name line, else the view's name (#24734).
             [&label.name, &view.name].into_iter().find(|name| !name.is_empty()).cloned(),
-            scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, scale.to_string())),
+            scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, marker.apply(scale.to_string()))),
         ]
         .into_iter()
         .flatten()

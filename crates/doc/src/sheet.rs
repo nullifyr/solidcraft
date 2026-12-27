@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
+use crate::display_units::DecimalMarker;
 use crate::expr::{self, Kind, Value};
 use crate::{DocError, Document, Result};
 
@@ -871,12 +872,17 @@ impl BendInfo {
     /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
     /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
     pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
+        self.note_with_marker(display, scale, digits, DecimalMarker::Point)
+    }
+
+    /// A flat pattern on paper uses its drawing's decimal marker for both numbers.
+    pub(crate) fn note_with_marker(&self, display: AngleDisplay, scale: f64, digits: usize, marker: DecimalMarker) -> String {
         format!(
             "B{} {} {}° R{}",
             self.index,
             if self.up { "UP" } else { "DOWN" },
-            compact_number(display.of(self.angle_deg), 3),
-            radius_text(self.radius * scale, digits)
+            marker.apply(compact_number(display.of(self.angle_deg), 3)),
+            marker.apply(radius_text(self.radius * scale, digits))
         )
     }
 }

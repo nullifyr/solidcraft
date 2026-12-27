@@ -2768,3 +2768,77 @@ fn a_design_differs_only_in_its_drawings_when_nothing_else_changed() {
     assert!(!id.same_apart_from(&before, &[DesignPart::Drawings]));
     assert!(before.clone() == before, "a copy is the same design");
 }
+
+fn read_before_decimal_comma(d: &Drawing) -> Drawing {
+    let mut old = file(d);
+    old["format"] = json!("solidcraft-drawing/35");
+    old.as_object_mut().unwrap().remove("format_pending");
+    read(&old).unwrap()
+}
+
+#[test]
+fn older_drawings_round_trip_with_their_original_number_format() {
+    use solidcraft_geom::gdt::Standard::{AsmeY14_5_2018, Iso1101_2017Iso5459_2024};
+
+    let papers = [PaperSize::A0, PaperSize::A1, PaperSize::A2, PaperSize::A3, PaperSize::A4, PaperSize::A5, PaperSize::Letter, PaperSize::AnsiB];
+    let check_profiles = |d: &mut Drawing, implicit: &str| {
+        for profile in std::iter::once(None).chain(DraftingProfile::built_ins().iter().map(Some)) {
+            d.drafting_profile = profile.cloned();
+            let loaded = read_before_decimal_comma(d);
+            assert_eq!(loaded.drafting_profile, d.drafting_profile);
+            assert_eq!(loaded.drafting_profile().id, profile.map_or(implicit, |p| p.id.as_str()), "{d:?}");
+            assert_eq!(read(&file(&loaded)).unwrap(), loaded);
+        }
+    };
+    let mut d = bare();
+    for paper in papers {
+        for orientation in [Orientation::Landscape, Orientation::Portrait] {
+            Arc::make_mut(&mut d.sheets[0]).sheet = drawing_sheet::Sheet::standard(paper, orientation);
+            for projection in [Projection::First, Projection::Third] {
+                d.projection = projection;
+                for standard in [None, Some(Iso1101_2017Iso5459_2024), Some(AsmeY14_5_2018)] {
+                    d.gdt_standard = standard;
+                    let asme = standard.map_or(matches!(paper, PaperSize::Letter | PaperSize::AnsiB), |s| s == AsmeY14_5_2018);
+                    check_profiles(&mut d, if asme { "asme_y14_5" } else { "iso_decimal_point" });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn changing_projection_alone_keeps_an_older_iso_drawings_point() {
+    let mut drawing = read_before_decimal_comma(&bare());
+    assert_eq!(drawing.projection, Projection::Third);
+    assert_eq!(drawing.gdt_standard, None);
+    assert_eq!(drawing.drafting_profile().id, "iso_decimal_point");
+    drawing.projection = Projection::First;
+    assert_eq!(drawing.drafting_profile().id, "iso_decimal_point");
+    assert_eq!(read(&file(&drawing)).unwrap().drafting_profile().id, "iso_decimal_point");
+}
+
+#[test]
+fn an_older_iso_drawing_keeps_its_saved_profile_or_implicit_point() {
+    use solidcraft_geom::gdt::Standard;
+
+    let mut drawing = bare();
+    drawing.projection = Projection::First;
+    assert_eq!(drawing.drafting_profile().id, "iso_129_1");
+    let mut old = file(&drawing);
+    old["format"] = json!("solidcraft-drawing/35");
+    old.as_object_mut().unwrap().remove("format_pending");
+    let reopened = read(&old).unwrap();
+    assert_eq!(reopened.drafting_profile().id, "iso_decimal_point");
+    assert_eq!(Drawing::from_json(&reopened.to_json().unwrap()).unwrap(), reopened);
+
+    old["projection"] = json!("third");
+    old["gdt_standard"] = json!(Standard::Iso1101_2017Iso5459_2024);
+    assert_eq!(read(&old).unwrap().drafting_profile().id, "iso_decimal_point");
+
+    let profile = DraftingProfile { length_decimals: 4, ..DraftingProfile::default() };
+    old["drafting_profile"] = json!(profile);
+    let reopened = read(&old).unwrap();
+    assert_eq!(reopened.drafting_profile.as_ref(), Some(&profile));
+    assert_eq!(reopened.drafting_profile(), &profile);
+    assert_eq!(file(&reopened)["drafting_profile"], old["drafting_profile"]);
+}

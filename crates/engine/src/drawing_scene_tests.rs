@@ -13846,3 +13846,20 @@ fn a_hover_over_another_rows_view_does_not_read_the_rim_under_its_outline() {
     assert!(matches!(hovered.source, Source::Silhouette { .. }), "{:?}", hovered.source);
     assert_eq!(hovered.path, clicked.path);
 }
+
+#[test]
+fn a_frame_redraws_its_decimal_marker_even_without_dimensions() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let frame = run(
+        &mut s,
+        "drawing.gdt.frame.add",
+        json!({"view": ids::encode(front), "controls": {"edge": [20, 0, 20]}, "at": [0, 30], "characteristic": "flatness", "tolerance_mm": 0.05}),
+    );
+    let id = ids::decode(frame["frame"].as_str().unwrap()).unwrap();
+    let point = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let comma = settled(&mut s, sheet);
+    // Frame text consists of strokes. Only the decimal glyph changes.
+    assert_ne!(group_of(&point.scene, id), group_of(&comma.scene, id));
+    assert_eq!(group_of(&comma.scene, id), group_of(&built(&s, sheet).scene, id));
+}

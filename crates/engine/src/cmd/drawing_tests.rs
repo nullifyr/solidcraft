@@ -242,6 +242,32 @@ fn tolerances(made: &Value) -> Value {
     cells.iter().find(|cell| cell["name"] == "general_tolerances").unwrap()["text"].clone()
 }
 
+#[test]
+fn built_in_tolerance_notes_match_the_drawing_decimal_mark() {
+    let mut s = design();
+    for (template, iso_comma, point) in
+        [("iso-a3-part", template::PART_NOTE_COMMA, template::PART_NOTE), ("iso-a2-assembly", template::ASSEMBLY_NOTE_COMMA, template::ASSEMBLY_NOTE)]
+    {
+        // Default third-angle ISO uses decimal points, and stays consistent if switched to ASME.
+        let made = run(&mut s, "drawing.create", json!({"template": template}));
+        assert_eq!(tolerances(&made), point);
+        run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+        assert_eq!(open_one(&s).sheets[0].title_block_overrides.get("general_tolerances").map(String::as_str), Some(point));
+        run(&mut s, "drawing.close", json!({}));
+
+        // First-angle ISO uses decimal commas.
+        let made = run(&mut s, "drawing.create", json!({"template": template, "projection": "first"}));
+        assert_eq!(tolerances(&made), iso_comma);
+        run(&mut s, "drawing.close", json!({}));
+
+        // ASME paper override uses decimal points even with first-angle projection.
+        let paper = json!({"size": {"standard": "ansi_b"}, "orientation": "landscape"});
+        let made = run(&mut s, "drawing.create", json!({"template": template, "projection": "first", "first_sheet_paper": paper}));
+        assert_eq!(tolerances(&made), point);
+        run(&mut s, "drawing.close", json!({}));
+    }
+}
+
 /// A drawing starts from the template named, else its kind's: a part's on ISO A3 with the part
 /// note over its general tolerances, an assembly's on ISO A2 with the assembly note, which
 /// `drawing.template.list` marks for the design. It keeps the template's projection unless given
@@ -266,7 +292,7 @@ fn a_drawing_starts_from_a_template() {
     let made = run(&mut s, "drawing.create", json!({"template": "iso-a4-assembly", "projection": "first", "language": "de"}));
     let sheet = &made["sheets"][0];
     assert_eq!((&sheet["size_mm"], &sheet["orientation"]), (&json!([297.0, 210.0]), &json!("landscape")), "the one named wins");
-    assert_eq!((&made["projection"], &made["language"], tolerances(&made)), (&json!("first"), &json!("de"), json!(template::ASSEMBLY_NOTE)));
+    assert_eq!((&made["projection"], &made["language"], tolerances(&made)), (&json!("first"), &json!("de"), json!(template::ASSEMBLY_NOTE_COMMA)));
     assert_eq!(open_one(&s).sheets[0].title_block, Some(solidcraft_geom::title_block::default_block()), "the built-in block");
     run(&mut s, "drawing.close", json!({}));
     let made = run(&mut s, "drawing.create", json!({"template": "iso-a1"}));

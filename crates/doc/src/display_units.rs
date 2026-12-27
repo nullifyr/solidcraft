@@ -57,6 +57,15 @@ pub enum DecimalMarker {
 }
 
 impl DecimalMarker {
+    /// Apply the marker to generated decimal text with its own precision rules, such as a
+    /// callout length or a scale. Never apply this to free text or identifiers.
+    pub fn apply(self, decimal: String) -> String {
+        match self {
+            Self::Point => decimal,
+            Self::Comma => decimal.replace('.', ","),
+        }
+    }
+
     pub(crate) const fn char(self) -> char {
         match self {
             Self::Point => '.',

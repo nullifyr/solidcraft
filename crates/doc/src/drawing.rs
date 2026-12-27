@@ -191,6 +191,10 @@ pub struct Drawing {
     /// The drawing's own copy of a drafting profile, if specified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafting_profile: Option<DraftingProfile>,
+    /// Preserve the implicit ISO decimal point of an older drawing or a standard kept on a
+    /// change of paper. Choosing a standard again releases it. A saved profile always wins.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_iso_point: bool,
     /// How a dimension writes its length: a decimal, or fractional inches where the unit is the
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
@@ -327,6 +331,7 @@ const RECORD_FIELDS: &[&str] = &[
     "properties",
     "units",
     "drafting_profile",
+    "keep_iso_point",
     "length_format",
     "projection",
     "updates",
@@ -652,6 +657,7 @@ impl Drawing {
             properties: Arc::default(),
             units: Units::default(),
             drafting_profile: None,
+            keep_iso_point: false,
             length_format: LengthFormat::default(),
             projection: Projection::default(),
             updates: Updates::default(),
@@ -699,11 +705,11 @@ impl Drawing {
         self.drafting_profile.as_ref().unwrap_or_else(|| {
             use solidcraft_geom::gdt::Standard;
             let [point, iso, asme] = DraftingProfile::built_ins();
+            // ISO 129-1:2018 4.1.1. Third-angle templates keep points unless ISO was chosen.
+            let use_comma = !self.keep_iso_point && (self.gdt_standard.is_some() || self.projection == Projection::First);
             match self.gdt_standard_in_use() {
                 Standard::AsmeY14_5_2018 => asme,
-                // ISO 129-1:2018 4.1.1. A first-angle ISO sheet or an explicit ISO standard
-                // uses its decimal comma. The built-in third-angle templates use decimal points.
-                Standard::Iso1101_2017Iso5459_2024 if self.gdt_standard.is_some() || self.projection == Projection::First => iso,
+                Standard::Iso1101_2017Iso5459_2024 if use_comma => iso,
                 Standard::Iso1101_2017Iso5459_2024 => point,
             }
         })
@@ -1578,6 +1584,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     drafting_profile: Option<DraftingProfile>,
     #[serde(default)]
+    keep_iso_point: bool,
+    #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
     projection: Projection,
@@ -1663,6 +1671,7 @@ impl DrawingWire<'_> {
             properties: self.properties,
             units: self.units,
             drafting_profile: self.drafting_profile,
+            keep_iso_point: self.keep_iso_point,
             length_format: self.length_format,
             projection: self.projection,
             updates: self.updates,

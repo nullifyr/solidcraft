@@ -287,6 +287,10 @@ impl Drawing {
         let standard = before.gdt_standard_in_use();
         if self.gdt_standard.is_none() && written && self.gdt_standard_in_use() != standard {
             self.gdt_standard = Some(standard);
+            // Keeping the paper's ISO standard must not turn a third-angle point into a comma.
+            self.keep_iso_point = standard == Standard::Iso1101_2017Iso5459_2024
+                && before.drafting_profile.is_none()
+                && before.drafting_profile().number.marker == crate::display_units::DecimalMarker::Point;
         }
     }
 

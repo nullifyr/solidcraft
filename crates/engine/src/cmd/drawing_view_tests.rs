@@ -6079,6 +6079,32 @@ fn a_flat_views_bend_note_reads_its_radius_in_the_drawings_units() {
     assert_eq!(written(&s), "B1 UP 90° R1");
 }
 
+#[test]
+fn flat_bend_notes_follow_the_drawing_marker_even_with_a_shared_model() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Shop", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1.5 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "angle": "82.5 deg"}));
+    run(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    run(&mut s, "drawing.create", json!({"projection": "first"}));
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1"}));
+    let written = |s: &Session| flat_texts(s, id).into_iter().map(|(text, ..)| text).collect::<String>();
+    assert_eq!(written(&s), "B1 UP 82,5° R1,5");
+
+    // The same design, model, body and units must be able to serve two drawings at once.
+    let mut point = (**s.drawing("test").unwrap()).clone();
+    point.keep_iso_point = true;
+    let view = crate::drawing_view::drawn_view(&s, &point, id).unwrap();
+    assert_eq!(view.bend_notes.as_ref().unwrap().notes[0].1, "B1 UP 82.5° R1.5");
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    assert_eq!(written(&s), "B1 UP 82.5° R1.5");
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "iso"}));
+    assert_eq!(written(&s), "B1 UP 82,5° R1,5");
+}
+
 /// A flat view saved with its design and opened again in a new session keeps its body and turn, and
 /// draws the same lines.
 #[test]

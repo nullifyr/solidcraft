@@ -80,7 +80,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
 
-use crate::display_units::NumberFormat;
+use crate::display_units::{DecimalMarker, NumberFormat};
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
 use crate::tolerance::DIAMETER_SIGN;
@@ -209,6 +209,7 @@ pub struct TextStyle {
     /// A length unit of the expression unit table (`mm`, `in`, `yd`, …), as a drawing fixes it.
     pub units: String,
     pub decimals: u8,
+    pub marker: DecimalMarker,
     /// The drawing's content language, a BCP 47 tag.
     pub language: String,
     /// Where the count of holes alike goes.
@@ -2223,7 +2224,7 @@ fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::r
 /// tapped hole whose thread runs its length is one line, the thread in place of the drill.
 pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     style.validate()?;
-    let len = |mm: f64| length(mm, style);
+    let len = |mm: f64| length(mm, style).map(|shown| style.marker.apply(shown));
     let diameter = len(c.diameter)?;
     let (count, after) = match (c.count > 1, style.count) {
         (false, _) => (String::new(), String::new()),
@@ -2249,7 +2250,10 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     match c.form {
         Form::Simple | Form::Drilled { .. } => {}
         Form::Counterbore { diameter, depth } => lines.push(format!("⌴ {DIAMETER_SIGN}{} ↧ {}", len(diameter)?, len(depth)?)),
-        Form::Countersink { diameter, angle } => lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, degrees(angle)?)),
+        Form::Countersink { diameter, angle } => {
+            let angle = style.marker.apply(degrees(angle)?);
+            lines.push(format!("⌵ {DIAMETER_SIGN}{} × {angle}°", len(diameter)?));
+        }
     }
     if let Some(first) = lines.first_mut() {
         first.push_str(&after);
@@ -2335,7 +2339,7 @@ mod tests {
     use cad_geom::det::DetMath;
 
     fn style(units: &str, decimals: u8, language: &str) -> TextStyle {
-        TextStyle { units: units.into(), decimals, language: language.into(), count: CountPlace::Before }
+        TextStyle { units: units.into(), decimals, marker: DecimalMarker::Point, language: language.into(), count: CountPlace::Before }
     }
 
     fn callout(count: usize, extent: Extent, form: Form) -> HoleCallout {
@@ -2426,6 +2430,13 @@ mod tests {
         assert_eq!(shown("M8X1").as_deref(), Some("M8x1"));
         assert_eq!(shown("M8").as_deref(), Some("M8"));
         assert_eq!(shown("M8x1.25").as_deref(), Some("M8"), "coarse: no pitch (ISO 261)");
+    }
+
+    #[test]
+    fn a_hole_uses_the_drawing_marker_for_lengths_and_angles() {
+        let hole = callout(1, Extent::Blind { depth: 10.5 }, Form::Countersink { diameter: 12.0, angle: 82.5_f64.to_radians() });
+        let comma = TextStyle { marker: DecimalMarker::Comma, ..style("mm", 2, "en") };
+        assert_eq!(text(&hole, &comma).unwrap(), ["⌀6,60 ↧ 10,50", "⌵ ⌀12,00 × 82,5°"]);
     }
 
     /// BTUSALLC/solidcraft issue 20: an angle with decimals of its own; a small length never 0;

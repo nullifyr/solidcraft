@@ -294,6 +294,7 @@ impl Values<'_> {
     /// The field `key` of `source`, when it has a value.
     fn field(&self, source: Source, key: &str) -> Option<String> {
         let d = self.drawing;
+        let number = |text| d.drafting_profile().number.marker.apply(text);
         let property = |metadata: &Metadata| key.strip_prefix(PROPERTIES).and_then(|name| metadata.text(name)).map(str::to_string);
         match source {
             Source::Drawing => match key {
@@ -317,7 +318,7 @@ impl Values<'_> {
             Source::Sheet => {
                 let sheet = d.sheets.get(self.sheet)?;
                 if key == "scale" {
-                    return d.sheet_scale(sheet.id).map(|s| s.to_string());
+                    return d.sheet_scale(sheet.id).map(|s| number(s.to_string()));
                 }
                 if sheet.excluded.count {
                     return (key == "name").then(|| sheet.name.clone());
@@ -337,9 +338,10 @@ impl Values<'_> {
                     "name" => Some(c.name.to_string()),
                     // What its bodies are made of, else the material its properties name.
                     "material" => c.material.or_else(|| c.metadata.text(crate::metadata::MATERIAL)).map(str::to_string),
-                    "mass" => c.mass.map(str::to_string),
+                    "mass" => c.mass.map(str::to_string).map(number),
                     "part_number" | "description" | "revision" => c.metadata.text(key).map(str::to_string),
-                    _ if SHEET_METAL.contains(&key) => c.sheet_metal?.get(key).map(str::to_string),
+                    "sheet_rule" => c.sheet_metal?.get(key).map(str::to_string),
+                    _ if SHEET_METAL.contains(&key) => c.sheet_metal?.get(key).map(str::to_string).map(number),
                     "finish" => c.metadata.finish().or_else(|| c.properties?.get(key).map(String::as_str)).map(str::to_string),
                     _ => {
                         let property = key.strip_prefix(PROPERTIES)?;
