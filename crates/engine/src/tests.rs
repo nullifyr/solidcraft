@@ -12123,11 +12123,11 @@ fn extrude_from_a_cone_along_its_axis_adds_the_full_sweep() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.revolve", json!({"sketch": "Meridian", "axis": {"origin": [0,0,0], "dir": [0,0,1]}, "angle": "360 deg", "body_name": "Cone"}));
     let before = volume(&mut s);
-    assert!((before - PI * 8.0_f64.powi(3) / 3.0).abs() < 1e-6, "{before}");
+    assert!((before - PI * 8.0_f64.det_powi(3) / 3.0).abs() < 1e-6, "{before}");
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3,1], "p1": [4,2]}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [3.5,1.5,-3.5_f64.hypot(1.5)], "distance": 3, "operation": "join"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [3.5,1.5,-3.5_f64.det_hypot(1.5)], "distance": 3, "operation": "join"}));
     let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default().to_owned();
     let measured = run(&mut s, "inspect.measure", json!({}));
     let bodies = measured["bodies"].as_array().unwrap();
@@ -12136,6 +12136,101 @@ fn extrude_from_a_cone_along_its_axis_adds_the_full_sweep() {
     let added = bodies[0]["volume_mm3"].as_f64().unwrap() - before;
     assert!((added - 3.0).abs() < 1e-6, "added {added} mm³, expected 3 mm³; {warning}");
     assert!(!warning.contains("From Object starts on a plane"), "{warning}");
+}
+
+fn extrude_from_cone_profile(top: i32, plane: Value, p0: [f64; 2], p1: [f64; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0,0,0], "x_dir": [1,0,0], "y_dir": [0,0,1]}, "name": "Meridian"}));
+    let points =
+        if top == 0 { json!([[0, 0], [10, -10], [0, -10], [0, 0]]) } else { json!([[0, -top], [top, -top], [10, -10], [0, -10], [0, -top]]) };
+    run(&mut s, "sketch.line", json!({"points": points, "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Meridian", "axis": {"origin": [0,0,0], "dir": [0,0,1]}, "angle": "360 deg", "body_name": "Cone"}));
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The square straddles the revolve seam (#23615). Every point moves 2 mm outside the cone.
+#[test]
+fn extrude_from_a_cone_across_the_seam() {
+    let mut s = extrude_from_cone_profile(0, json!("XY"), [4.0, -0.5], [5.0, 0.5]);
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4.5,0,-4.5], "distance": 2, "operation": "join"}));
+    let warning = s.model.results.last().unwrap().warning.clone().unwrap_or_default();
+    let added = volume(&mut s) - PI * 1000.0 / 3.0;
+    assert!((added - 2.0).abs() < 1e-6, "added {added} mm³, {warning}");
+    assert!(!warning.contains("From Object starts on a plane"), "{warning}");
+}
+
+/// A 1 mm square, 2 mm into the frustum, stays above its base at z = -10.
+#[test]
+fn extrude_from_a_cone_cuts_a_frustum_with_negative_distance_or_direction() {
+    for (direction, distance) in [("positive", -2), ("negative", 2)] {
+        let mut s = extrude_from_cone_profile(2, json!("XY"), [4.0, 1.0], [5.0, 2.0]);
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Profile", "from": [4.5,1.5,-4.5_f64.det_hypot(1.5)], "direction": direction, "distance": distance, "operation": "cut"}),
+        );
+        let warning = s.model.results.last().unwrap().warning.as_deref().unwrap_or_default();
+        assert!(!warning.contains("From Object starts on a plane"), "{warning}");
+        let removed = PI * (1000.0 - 8.0) / 3.0 - volume(&mut s);
+        assert!((removed - 2.0).abs() < 1e-6, "removed {removed} mm³");
+    }
+}
+
+/// Apex (20, 3, 7), axis towards -X. The sketch normal is -X too. The two ends
+/// of a new body swept back towards +X are x = 20 - r and x = 22 - r.
+#[test]
+fn extrude_from_a_cone_with_a_turned_and_shifted_axis() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"base": [10,3,7], "axis": [1,0,0], "radius": 10, "height": 10}));
+    let profile = json!({"origin": [20,3,7], "x_dir": [0,1,0], "y_dir": [0,0,-1]});
+    run(&mut s, "sketch.create", json!({"plane": profile, "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [4,-2], "p1": [5,-1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pick = [20.0 - 4.5_f64.det_hypot(1.5), 7.5, 8.5];
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": pick, "distance": -2, "operation": "new", "body_name": "Probe"}));
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Probe"]}));
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true, "{body}");
+    assert_eq!(body["face_types"]["cone"], 2, "{body}");
+    assert!((body["volume_mm3"].as_f64().unwrap() - 2.0).abs() < 1e-6, "{body}");
+    assert!((body["bbox"]["min"][0].as_f64().unwrap() - (20.0 - 29.0_f64.sqrt())).abs() < 1e-6, "{body}");
+    assert!((body["bbox"]["max"][0].as_f64().unwrap() - (22.0 - 17.0_f64.sqrt())).abs() < 1e-6, "{body}");
+}
+
+/// The transverse line through the profile centre meets both sides at x = ±4.5.
+#[test]
+fn extrude_from_a_cone_across_its_axis_warns_and_keeps_the_picked_side() {
+    let yz = json!({"origin": [0,0,0], "x_dir": [0,1,0], "y_dir": [0,0,1]});
+    let mut s = extrude_from_cone_profile(0, yz, [-0.5, -5.0], [0.5, -4.0]);
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4.5,0,-4.5], "distance": 2, "operation": "new", "body_name": "Probe"}));
+    let warning = s.model.results.last().unwrap().warning.as_deref().unwrap_or_default();
+    assert!(warning.contains("From Object starts on a plane") && warning.contains("picked-side"), "{warning}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Probe"]}));
+    let bbox = &measured["bodies"][0]["bbox"];
+    assert!((bbox["min"][0].as_f64().unwrap() - 4.5).abs() < 1e-6 && (bbox["max"][0].as_f64().unwrap() - 6.5).abs() < 1e-6, "{bbox}");
+}
+
+/// The last two squares have every edge on the cone but enclose its apex or the
+/// missing top of a frustum. A section checked only at its edges can miss that gap.
+#[test]
+fn extrude_from_a_cone_warns_when_the_profile_overhangs_or_spans_the_apex() {
+    for (top, p0, p1, area) in [
+        (0, [9.0, -1.0], [12.0, 1.0], 6.0),
+        (0, [11.0, -1.0], [12.0, 1.0], 2.0),
+        (0, [-1.0, -1.0], [1.0, 1.0], 4.0),
+        (2, [-3.0, -3.0], [3.0, 3.0], 36.0),
+    ] {
+        let mut s = extrude_from_cone_profile(top, json!("XY"), p0, p1);
+        run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [4.5,0,-4.5], "distance": 2, "operation": "new", "body_name": "Probe"}));
+        let warning = s.model.results.last().unwrap().warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("From Object starts on a plane"), "{p0:?} {warning}");
+        let (lo, hi, v) = z_span_and_volume(&mut s, "Probe");
+        assert!((v - 2.0 * area).abs() < 1e-6 && (hi - lo - 2.0).abs() < 1e-6, "{p0:?} {lo} {hi} {v}");
+    }
 }
 
 /// A profile that doesn't land wholly on the cylinder's side keeps the level start at z = 18 - 7 = 11,

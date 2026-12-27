@@ -1,0 +1,1 @@
+make: Extrude From Object along a cone axis follows the picked conical face at both ends of the sweep instead of starting on a parallel plane (#23615)

@@ -25254,32 +25254,21 @@ fn feature_tools_with_constructor(
             };
             // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read
             // as a torus: it starts at the level as then, without this warning.
-            let curved_from = from_face.filter(|&(bi, fi)| {
-                tst.bodies.get(bi).is_some_and(|target| {
-                    matches!(
-                        kernel::face_surface(&target.body, fi),
-                        Some(
-                            s @ (kernel::FaceSurface::Cylinder { .. }
-                                | kernel::FaceSurface::Cone { .. }
-                                | kernel::FaceSurface::Sphere { .. }
-                                | kernel::FaceSurface::Torus { .. })
-                        ) if !s.is_lemon()
-                    )
-                })
+            let curved_from = from_face.and_then(|(bi, fi)| {
+                let target = tst.bodies.get(bi)?;
+                let surface = kernel::face_surface(&target.body, fi)?;
+                (!matches!(surface, kernel::FaceSurface::Plane { .. }) && !surface.is_lemon()).then_some((target, fi, surface))
             });
-            // The cylinder section helper selects the picked side. An axial ray meets
-            // the cone's single nappe once, so the standard cone split can section it.
-            // Other directions and surfaces still need a way to select the crossing.
+            // The cylinder split selects the picked side. A line parallel to a cone's
+            // axis meets its single nappe only once, in either direction of travel.
             let curved_level_because = if curved_from.is_none() {
                 None
             } else if extent.from_curved_level {
                 Some("the design was saved before the start followed the curved face")
-            } else if curved_from.is_some_and(|(bi, fi)| {
-                tst.bodies.get(bi).is_some_and(|target| match kernel::face_surface(&target.body, fi) {
-                    Some(kernel::FaceSurface::Cylinder { .. }) => false,
-                    Some(kernel::FaceSurface::Cone { axis, .. }) => axis.vec().dot(n).abs() <= 1.0 - 1e-12,
-                    _ => true,
-                })
+            } else if curved_from.is_some_and(|(_, _, surface)| match surface {
+                kernel::FaceSurface::Cylinder { .. } => false,
+                kernel::FaceSurface::Cone { axis, .. } => !cad_geom::vector::directions_aligned(axis.vec().into(), n.into(), 1.0 - 1e-12, true),
+                _ => true,
             }) {
                 Some("picked-side sections are not supported for this curved surface")
             } else if tapered {
@@ -25468,9 +25457,7 @@ fn feature_tools_with_constructor(
             let mut at_body = false;
             // Reuse To Object's exact on-face section test at both translated ends.
             // Subtracting the two sections leaves the swept surface, with no planar cap.
-            if let Some((bi, fi)) = curved_from.filter(|_| curved_level_because.is_none())
-                && let Some(target) = tst.bodies.get(bi)
-            {
+            if let Some((target, fi, surface)) = curved_from.filter(|_| curved_level_because.is_none()) {
                 // A section is an improvement over the level start only when the whole
                 // attempt succeeds. Discard partial tools on ordinary geometry failures;
                 // an internal kernel failure must still reach the caller.
@@ -25498,6 +25485,15 @@ fn feature_tools_with_constructor(
                     let mut out = Vec::new();
                     for region in &regions {
                         for tool in centered_extrude(&ss.plane, region, start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
+                            // The section edges alone cannot tell whether the profile covers
+                            // the apex or encloses a frustum's missing tip. Check the prism
+                            // at the projected apex, including contact with its boundary.
+                            if let kernel::FaceSurface::Cone { apex, .. } = surface {
+                                let on_cap = ss.plane.offset(start).to_world(ss.plane.to_local(apex));
+                                if tool.body.classify_point(on_cap)? != kernel::PointClass::Outside {
+                                    return Err(refusal("the profile reaches the cone axis"));
+                                }
+                            }
                             let section = |body: &Body, h: f64| -> Result<Vec<Traced>> {
                                 kernel::face_split_if_on_face(&tool.body, body, fi, pick + n * h, &ss.plane, start, far)
                                     .map_err(|e| match e {
@@ -25531,6 +25527,9 @@ fn feature_tools_with_constructor(
                         let why = match &e {
                             DocError::Invalid(message) if message.ends_with("the surface sections leave no solid") => {
                                 "the surface sections leave no solid"
+                            }
+                            DocError::Invalid(message) if message.ends_with("the profile reaches the cone axis") => {
+                                "the profile reaches the cone axis"
                             }
                             _ => "the profile does not lie fully on the curved face",
                         };
