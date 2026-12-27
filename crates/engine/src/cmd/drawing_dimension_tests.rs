@@ -218,6 +218,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         override_text: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         tolerance: None,
@@ -8723,6 +8724,40 @@ fn a_crossing_the_section_draws_wins_over_a_corner_hidden_bodies_share() {
     assert!((wall["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{wall}");
 }
 
+/// A dimension takes the drawing's second unit unless it chooses (#22084): `none`, or a unit of its
+/// own, on `drawing.dimension.add` or `edit`, and `drawing` takes the drawing's again. The box's top
+/// edge, 80 mm, reads 3.15 in after it or 8.0 cm under it; an angle never shows one; a word or record
+/// it can't read is refused with nothing changed.
+#[test]
+fn a_dimension_shows_the_drawings_second_unit_or_its_own() {
+    let (mut s, view) = front_view();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.set", json!({"units": "mm", "alternate_unit": {"unit": "in", "decimals": 2, "place": "brackets"}}));
+    let added = run(&mut s, ADD, json!({"view": view, "kind": {"length": {"edge": [40, 0, 30]}}, "decimals": 0}))["dimension"].clone();
+    let text = |s: &mut Session| run(s, INSPECT, json!({"dimension": added}))["text"].as_str().map(str::to_owned);
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "none"}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80"), "none of its own");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": {"unit": "cm", "decimals": 1, "place": "below"}}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80\n8.0 cm"), "its own, under the first");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing"}})).unwrap();
+    assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's again");
+    // With a tolerance, the limits it allows, rounded inward: 79.9 to 80.1 mm is 3.146 to 3.153 in.
+    let own = json!({"unit": "in", "decimals": 3, "place": "brackets"});
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": own, "tolerance": {"plus": 0.1, "minus": 0.1}}})).unwrap();
+    let toleranced = text(&mut s).unwrap();
+    assert!(toleranced.starts_with("80") && toleranced.ends_with(" [3.153/3.146 in]"), "{toleranced}");
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing", "tolerance": null}})).unwrap();
+    let steps = s.undo.len();
+    for hostile in [json!("inches"), json!({"unit": "deg", "decimals": 1, "place": "below"}), json!({"unit": "in"}), json!(2)] {
+        assert!(s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}})).is_err(), "{hostile}: accepted");
+        assert_eq!(s.undo.len(), steps, "{hostile}: nothing changed");
+    }
+    let own = json!({"unit": "in", "decimals": 2, "place": "brackets"});
+    let angle = run(&mut s, ADD, json!({"view": view, "kind": {"angle": {"a": [40, 0, 30], "b": [0, 0, 15]}}, "decimals": 1, "alternate_unit": own}));
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": angle["dimension"]}))["text"], json!("90.0°"), "an angle shows none");
+}
+
 /// #38838: a dimension can end at the centre of a slot, given by either of its round ends. A slot of
 /// radius 4 between (30, 20) and (30, 40) is 30 from both edges of the plate, whichever end names it;
 /// when the slot grows, its dimension follows the middle. The arc of a rounded corner, two arcs that
@@ -9066,5 +9101,34 @@ fn drawing_tolerances_follow_the_standard_in_command_text_and_on_paper() {
             let texts: Vec<_> = group["items"].as_array().unwrap().iter().filter_map(|item| item["text"].as_str()).collect();
             assert_eq!(texts, labels, "{standard:?} {tolerance}");
         }
+    }
+}
+
+/// The 62.5 mm nominal converts to 2.461 in. The limits of 62.45 and 62.55 mm
+/// round inward to 2.459 and 2.462 in, whether given directly or as deviations.
+#[test]
+fn both_units_follow_the_drawing_mark_for_values_deviations_and_limits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 62.5, "width": 20, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    run(&mut s, "drawing.set", json!({"units": "mm", "projection": "first", "alternate_unit": {"unit": "in", "decimals": 3, "place": "brackets"}}));
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Box"}}, "decimals": 2}));
+    let dimension = &added["dimension"];
+    for (profile, plain, symmetric, limits) in [
+        (None, "62,50 [2,461 in]", "62,50 ±0,05 [2,462/2,459 in]", "62,55/62,45\n2,462/2,459 in"),
+        (Some("iso_decimal_point"), "62.50 [2.461 in]", "62.50 ±0.05 [2.462/2.459 in]", "62.55/62.45\n2.462/2.459 in"),
+        (Some("asme_y14_5"), "62.5 [2.461 in]", "62.5 ±0.05 [2.462/2.459 in]", "62.55/62.45\n2.462/2.459 in"),
+    ] {
+        if let Some(profile) = profile {
+            run(&mut s, "drawing.set", json!({"profile": profile}));
+        }
+        let inspect = |s: &mut Session| run(s, INSPECT, json!({"dimension": dimension}));
+        reads(&inspect(&mut s), 62.5, plain);
+        edit(&mut s, dimension, json!({"tolerance": {"plus": 0.05, "minus": 0.05}}));
+        reads(&inspect(&mut s), 62.5, symmetric);
+        let below = json!({"unit": "in", "decimals": 3, "place": "below"});
+        edit(&mut s, dimension, json!({"alternate_unit": below, "tolerance": {"upper": 62.55, "lower": 62.45}}));
+        reads(&inspect(&mut s), 62.5, limits);
+        edit(&mut s, dimension, json!({"alternate_unit": "drawing", "tolerance": null}));
     }
 }
