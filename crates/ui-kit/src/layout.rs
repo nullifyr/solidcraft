@@ -286,15 +286,20 @@ pub fn status_line(ui: &mut Ui, text: &str, tone: StatusTone) -> Response {
     response
 }
 
+/// Expression row with the editor response, for forms that format the value on focus loss.
+pub fn expr_row_response(ui: &mut Ui, label: &str, value: &mut String, hint: &str, positive: bool) -> (bool, Response) {
+    scrub_row(ui, label, |ui, scrub| {
+        if let Some(scrub) = scrub {
+            super::fields::scrub(ui, scrub, value, positive);
+        }
+        super::checked_field(ui, value, hint, false)
+    })
+}
+
 /// Declarative expression row; retains the field's completion and accepted Enter. Tokens: `row, field`.
 /// Dragging the label sideways changes a literal value (`fields::scrub`).
 pub fn expr_row(ui: &mut Ui, label: &str, value: &mut String) -> bool {
-    scrub_row(ui, label, |ui, scrub| {
-        if let Some(scrub) = scrub {
-            super::fields::scrub(ui, scrub, value, false);
-        }
-        super::field(ui, value)
-    })
+    expr_row_response(ui, label, value, "", false).0
 }
 
 /// Expression row whose scenario/accessibility handles use `handle` instead of `label`, for
@@ -308,12 +313,7 @@ pub fn expr_row_as(ui: &mut Ui, label: &str, handle: &str, value: &mut String) -
 
 /// Expression row whose scrubbed value stops at zero (for physical dimensions like radius or thickness).
 pub fn expr_row_positive(ui: &mut Ui, label: &str, value: &mut String) -> bool {
-    scrub_row(ui, label, |ui, scrub| {
-        if let Some(scrub) = scrub {
-            super::fields::scrub(ui, scrub, value, true);
-        }
-        super::field(ui, value)
-    })
+    expr_row_response(ui, label, value, "", true).0
 }
 
 /// Expression row with a checked field; preserves completion, Enter and label scrubbing.
@@ -335,37 +335,12 @@ pub fn count_row(ui: &mut Ui, label: &str, value: &mut String, limits: &super::C
 /// Expression row with an empty-value hint. Tokens: `row, hint_field`.
 /// Its label scrubs a literal value as `expr_row`'s does.
 pub fn hint_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> bool {
-    scrub_row(ui, label, |ui, scrub| {
-        if let Some(scrub) = scrub {
-            super::fields::scrub(ui, scrub, value, false);
-        }
-        super::hint_field(ui, value, hint)
-    })
-}
-
-/// Expression row that lets the host format the value after its editor loses focus.
-pub fn committing_expr_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str, positive: bool, commit: impl FnOnce(&mut String)) -> bool {
-    scrub_row(ui, label, |ui, scrub| {
-        if let Some(scrub) = scrub {
-            super::fields::scrub(ui, scrub, value, positive);
-        }
-        let (enter, _, response) = super::fields::editor(ui, value, hint, true);
-        if response.lost_focus() {
-            commit(value);
-            ui.ctx().request_repaint();
-        }
-        enter
-    })
+    expr_row_response(ui, label, value, hint, false).0
 }
 
 /// Expression row with a hint whose scrubbed value stops at zero.
 pub fn hint_row_positive(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> bool {
-    scrub_row(ui, label, |ui, scrub| {
-        if let Some(scrub) = scrub {
-            super::fields::scrub(ui, scrub, value, true);
-        }
-        super::hint_field(ui, value, hint)
-    })
+    expr_row_response(ui, label, value, hint, true).0
 }
 
 /// Expression row with an empty-value hint and step arrows; `next` steps the text as

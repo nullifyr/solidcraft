@@ -196,6 +196,19 @@ fn visible_target(ui: &egui::Ui, target: &str, rect: egui::Rect) {
     }
 }
 
+/// A formula like `=2` is a bare number to the evaluator, but keep it as typed in the editor.
+fn dimension_with_unit(value: &str, unit: &str) -> Option<String> {
+    use solidcraft_engine::doc::{DocError, expr};
+    let text = value.trim();
+    if text.starts_with('=') || !expr::is_bare_number(text) {
+        return None;
+    }
+    let shown = format!("{text} {unit}");
+    // A number token can overflow, including when scaled to the model's unit.
+    expr::eval_with(&shown, &|_| Err(DocError::Expr(String::new()))).ok()?;
+    Some(shown)
+}
+
 fn show(
     ui: &mut egui::Ui,
     id: &str,
@@ -207,18 +220,14 @@ fn show(
 ) -> bool {
     match element {
         Element::Expression { label, value, hint, positive, unit_on_blur, .. } => {
-            let enter = match (unit_on_blur, positive, hint.is_empty()) {
-                (Some(unit), _, _) => kit::committing_expr_row(ui, label, value, hint, positive, |value| {
-                    let text = value.trim();
-                    if !text.starts_with('=') && solidcraft_engine::doc::expr::is_bare_number(text) {
-                        *value = format!("{text} {unit}");
-                    }
-                }),
-                (None, false, true) => kit::expr_row(ui, label, value),
-                (None, true, true) => kit::expr_row_positive(ui, label, value),
-                (None, false, false) => kit::hint_row(ui, label, value, hint),
-                (None, true, false) => kit::hint_row_positive(ui, label, value, hint),
-            };
+            let (enter, response) = kit::expr_row_response(ui, label, value, hint, positive);
+            if let Some(unit) = unit_on_blur
+                && response.lost_focus()
+                && let Some(shown) = dimension_with_unit(value, unit)
+            {
+                *value = shown;
+                ui.ctx().request_repaint();
+            }
             offer_variable(ui, value);
             enter
         }
@@ -355,5 +364,20 @@ fn show(
         }
         Element::Content(value) => report::show(ui, id, host_id, value, control_rect),
         Element::Control(control) => sketch_controls::show(ui, control, scoped),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dimension_with_unit;
+
+    #[test]
+    fn only_finite_bare_dimensions_gain_a_unit() {
+        for (input, expected) in [("  -1.50  ", "-1.50 mm"), ("+0.25", "+0.25 mm"), ("2,5", "2,5 mm"), (".5", ".5 mm")] {
+            assert_eq!(dimension_with_unit(input, "mm").as_deref(), Some(expected), "{input}");
+        }
+        for input in ["", "  ", " 4 cm ", "2 deg", "=2", "  = -3.5 ", "2 * 3", "1/2", "wall", "wall = 2", "1..2", "2 +", "NaN", "1e999"] {
+            assert_eq!(dimension_with_unit(input, "in"), None, "{input}");
+        }
     }
 }

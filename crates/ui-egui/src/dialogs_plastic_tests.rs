@@ -383,11 +383,6 @@ fn plastic_dimensions_show_units_after_tab() {
             "Length",
         ),
     ];
-    let type_value = |h: &mut Harness, field: &str, input: &str| {
-        h.step(&json!({"click":{"handle":format!("dialog:{field}")}})).unwrap();
-        h.step(&json!({"key":"A","cmd":true})).unwrap();
-        h.step(&json!({"text":input})).unwrap();
-    };
     let tab = |h: &mut Harness| {
         h.step(&json!({"key":"Tab"})).unwrap();
         h.frames(3);
@@ -411,7 +406,7 @@ fn plastic_dimensions_show_units_after_tab() {
         let edits: &[(&str, &str)] =
             if command == "plastic.lip" { &[("3", "3 mm"), ("4 cm", "4 cm"), ("2 * 3", "2 * 3"), ("=2", "=2")] } else { &[("3", "3 mm")] };
         for &(input, expected) in edits {
-            type_value(&mut h, field, input);
+            type_dimension(&mut h, field, input);
             assert_eq!(read(&h), input, "{command}: typing leaves the text editable");
             tab(&mut h);
             assert_eq!(read(&h), expected, "{command}: text after leaving the field");
@@ -419,9 +414,115 @@ fn plastic_dimensions_show_units_after_tab() {
         if command == "plastic.lip" {
             h.app.session.doc_mut().units = "in".into();
             h.frames(3);
-            type_value(&mut h, field, "0.1");
+            type_dimension(&mut h, field, "0.1");
             tab(&mut h);
             assert_eq!(read(&h), "0.1 in", "{command}: typed lengths use the design unit");
         }
     }
+}
+
+fn type_dimension(h: &mut crate::scenario::Harness, field: &str, input: &str) {
+    h.step(&json!({"click":{"handle":format!("dialog:{field}")}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":input})).unwrap();
+}
+
+#[test]
+fn plastic_new_dimensions_use_inches_on_focus_loss() {
+    let mut shown = Vec::new();
+    for (command, field) in [
+        ("plastic.lip", "Width"),
+        ("plastic.boss", "Diameter"),
+        ("plastic.snap_fit", "Thickness"),
+        ("plastic.rest", "Diameter"),
+        ("plastic.manage_rules", "Thickness"),
+    ] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.start(command);
+        h.frames(3);
+        type_dimension(&mut h, field, "  0.125  ");
+        h.step(&json!({"key":"Tab"})).unwrap();
+        h.frames(3);
+        let value = match &h.app.dialog.as_ref().unwrap().kind {
+            Kind::Plastic(Pl::Lip { width, .. }) => width,
+            Kind::Plastic(Pl::Boss { diameter, .. } | Pl::Rest { diameter, .. }) => diameter,
+            Kind::Plastic(Pl::SnapFit { thickness, .. }) => thickness,
+            Kind::Plastic(Pl::Rules { values, .. }) => &values[1],
+            other => panic!("unexpected dialog for {command}: {other:?}"),
+        };
+        shown.push(value.clone());
+    }
+    assert_eq!(shown, ["0.125 in"; 5]);
+}
+
+#[test]
+fn plastic_angles_and_counts_on_click_away() {
+    for command in ["plastic.boss", "plastic.rest", "plastic.manage_rules"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.start(command);
+        h.frames(3);
+        if command == "plastic.manage_rules" {
+            type_dimension(&mut h, "Draft", "1.25");
+            type_dimension(&mut h, "Material", "123");
+        } else {
+            h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+            h.frames(3);
+            type_dimension(&mut h, "Draft Angle", "1.25");
+            if command == "plastic.boss" {
+                type_dimension(&mut h, "Ribs", "3");
+            }
+        }
+        let next = if command == "plastic.manage_rules" { "Thickness" } else { "Height" };
+        h.step(&json!({"click":{"handle":format!("dialog:{next}")}})).unwrap();
+        h.frames(3);
+        match &h.app.dialog.as_ref().unwrap().kind {
+            Kind::Plastic(Pl::Boss { draft, ribs, .. }) => {
+                assert_eq!(draft, "1.25 deg");
+                assert_eq!(ribs, "3");
+            }
+            Kind::Plastic(Pl::Rest { draft, .. }) => assert_eq!(draft, "1.25 deg"),
+            Kind::Plastic(Pl::Rules { values, .. }) => {
+                assert_eq!(values[0], "123");
+                assert_eq!(values[7], "1.25 deg");
+            }
+            other => panic!("unexpected dialog for {command}: {other:?}"),
+        }
+    }
+}
+
+/// The editor pins its starting document. Change units before opening it for a real edit.
+#[test]
+fn plastic_lip_reopens_with_the_applied_unit_after_undo_and_redo() {
+    use crate::scenario::Harness;
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":80,"width":50,"height":30})).unwrap();
+    h.app.run("solid.shell", json!({"faces":[[40,25,30]],"thickness":2})).unwrap();
+    h.app.run("plastic.lip", json!({"face":[1,25,30],"width":1,"height":2})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    type_dimension(&mut h, "Height", "0.1");
+    h.step(&json!({"key":"Tab"})).unwrap();
+    h.frames_after_preview(3);
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["height"], "0.1 in");
+    assert!(h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let reopened_height = |h: &Harness| {
+        let Kind::Plastic(Pl::Lip { height, .. }) = edit_dialog(&h.app, id, None).unwrap().kind else { panic!("expected Lip") };
+        height
+    };
+    assert_eq!(reopened_height(&h), "0.1 in");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(reopened_height(&h), "2 mm");
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(reopened_height(&h), "0.1 in");
 }

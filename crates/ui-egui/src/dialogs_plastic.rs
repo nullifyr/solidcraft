@@ -242,19 +242,25 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
             enter |= render(host, [Field::choice("pl_rest", "Shape", &mut shape, &["Round", "Rectangular"])]);
             *round = shape == 0;
             let mut fields = if *round {
-                vec![Field::expr("diameter", "Diameter", diameter, unit)]
+                vec![Field::expr("diameter", "Diameter", diameter, unit).with_unit_on_blur(unit)]
             } else {
-                vec![Field::expr("width", "Width", width, unit), Field::expr("length", "Length", length, unit)]
+                vec![
+                    Field::expr("width", "Width", width, unit).with_unit_on_blur(unit),
+                    Field::expr("length", "Length", length, unit).with_unit_on_blur(unit),
+                ]
             };
             let draft_hint = inherited("deg", "from the rule");
             let wall_hint = inherited(unit, "solid");
             fields.extend([
-                Field::expr("height", "Height", height, unit),
+                Field::expr("height", "Height", height, unit).with_unit_on_blur(unit),
                 Field::section(
                     "rest_advanced",
                     "Advanced",
                     false,
-                    vec![Field::expr("draft", "Draft Angle", draft, &draft_hint), Field::expr("thickness", "Wall Thickness", thickness, &wall_hint)],
+                    vec![
+                        Field::expr("draft", "Draft Angle", draft, &draft_hint).with_unit_on_blur("deg"),
+                        Field::expr("thickness", "Wall Thickness", thickness, &wall_hint).with_unit_on_blur(unit),
+                    ],
                 ),
             ]);
             enter |= render(host, fields);
@@ -280,13 +286,19 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
                     }
                 },
                 fields: {
-                    let keys = rule_keys();
-                    for (i, v) in values.iter_mut().enumerate() {
-                        let label = if i == 0 { "Material".to_string() } else { keys.get(i - 1).map(|k| label_of(k)).unwrap_or_default() };
-                        if i == 0 {
-                            enter |= render(host, [Field::text("material", &label, v, "")]);
-                        } else if let Some(key) = keys.get(i - 1) {
-                            enter |= render(host, [Field::expr(key, &label, v, "")]);
+                    if let Some((material, dimensions)) = values.split_first_mut() {
+                        enter |= render(host, [Field::text("material", "Material", material, "")]);
+                        if let Some(base) = rules.get(*pick).or(rules.first()) {
+                            for ((key, _, kind), value) in base.fields().into_iter().zip(dimensions) {
+                                let label = label_of(key);
+                                let field = Field::expr(key, &label, value, "");
+                                let field = match kind {
+                                    ValueKind::Length => field.with_unit_on_blur(unit),
+                                    ValueKind::Angle => field.with_unit_on_blur("deg"),
+                                    _ => field,
+                                };
+                                enter |= render(host, [field]);
+                            }
                         }
                     }
                 }
