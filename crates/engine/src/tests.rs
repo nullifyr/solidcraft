@@ -2784,6 +2784,7 @@ mod drafted_off_xy_saved;
 mod drafted_round_shell_saved;
 mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
+mod extend_beside;
 mod extend_up_to_longer_saved;
 mod extended_split_thicken_saved;
 mod fillet_cone_run_out_saved;
@@ -2845,6 +2846,7 @@ mod narrow_bevelled_end_chamfer_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod near_crossings_saved;
+mod needle_top_taper_saved;
 mod notch_rounds_ball_saved;
 mod nudge_slivers;
 mod nut_chamfer_saved;
