@@ -383,6 +383,19 @@ pub fn surface_on_sphere(
     Ok(())
 }
 
+fn spline_data(c: &Curve) -> Result<(&[f64], Vec<[f64; 4]>), EvalError> {
+    match c {
+        Curve::Spline { knots, points } => Ok((
+            knots,
+            points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+        )),
+        Curve::RationalSpline { knots, homogeneous } => Ok((knots, homogeneous.clone())),
+        _ => Err(EvalError::Unsupported(
+            "on-sphere certificate: a curve that is not a NURBS".into(),
+        )),
+    }
+}
+
 /// Certifies that the NURBS curve `c` (a `Spline` or `RationalSpline`) lies on the sphere of
 /// `centre` and `radius`, as [`surface_on_sphere`] does a surface.
 ///
@@ -397,18 +410,7 @@ pub fn curve_on_sphere(
     rel_tol: f64,
 ) -> Result<(), EvalError> {
     sphere(centre, radius)?;
-    let (knots, mut pts): (&[f64], Vec<[f64; 4]>) = match c {
-        Curve::Spline { knots, points } => (
-            knots,
-            points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
-        ),
-        Curve::RationalSpline { knots, homogeneous } => (knots, homogeneous.clone()),
-        _ => {
-            return Err(EvalError::Unsupported(
-                "on-sphere certificate: a curve that is not a NURBS".into(),
-            ))
-        }
-    };
+    let (knots, mut pts) = spline_data(c)?;
     let (mx, mw) = magnitudes(pts.iter());
     curve_coefficients(
         knots,
@@ -555,7 +557,18 @@ pub fn refine_circle(
     check_points(homogeneous.iter()).ok()?;
     let magnitudes = magnitudes(homogeneous.iter());
     let (knots, trim_points) = super::pcurve::segment(2, knots, homogeneous, lo, hi).ok()?;
-    let bound = |circle| circle_gap_bound(&knots, &trim_points, magnitudes, circle);
+    // Segment inserts each endpoint up to degree two. Allow for all four insertions.
+    let bound = |(centre, radius, normal)| {
+        gap_bound(
+            &knots,
+            &trim_points,
+            magnitudes,
+            centre,
+            radius,
+            Some(normal),
+            4,
+        )
+    };
     let old = fit.and_then(bound).unwrap_or(f64::INFINITY);
     if fit.is_some_and(|(_, radius, _)| old <= 1e-12 * radius.max(1.0)) {
         return None;
@@ -581,19 +594,37 @@ pub fn refine_circle(
     (gap < old && gap <= 1e-9 * radius.max(1.0)).then_some(candidate)
 }
 
-/// Bound the trimmed curve's distance to a circle by its sphere and plane errors. The
+/// Bound a whole clamped spline's distance to a sphere, including at its poles.
+/// For distance d to the centre, |d - R| = |F| / (W² (d + R)) ≤ |F| / (min(W)² R).
+/// Returns `None` when the Bernstein coefficients cannot certify a finite bound.
+#[must_use]
+pub fn curve_gap_bound(curve: &Curve, centre: [f64; 3], radius: f64) -> Option<f64> {
+    let (knots, points) = spline_data(curve).ok()?;
+    gap_bound(
+        knots,
+        &points,
+        magnitudes(points.iter()),
+        centre,
+        radius,
+        None,
+        0,
+    )
+}
+
+/// Bound the curve's distance to a sphere, or to a circle by its sphere and plane errors. The
 /// numerator of the sphere residual is the Bernstein polynomial used by `curve_on_sphere`.
 /// Positive weights bound its denominator below, and bound the plane error by the control
 /// points' furthest plane distance.
-fn circle_gap_bound(
+fn gap_bound(
     knots: &[f64],
     points: &[[f64; 4]],
     (mx, mw): (f64, f64),
-    (centre, radius, normal): Circle,
+    centre: [f64; 3],
+    radius: f64,
+    normal: Option<[f64; 3]>,
+    trim_insertions: usize,
 ) -> Option<f64> {
     sphere(centre, radius).ok()?;
-    // Segment inserts each endpoint up to degree two. Allow for all four insertions.
-    let trim_insertions = 4;
     let rounding = gamma(6 * trim_insertions);
     let w_error = rounding * mw;
     let mut w_min = f64::INFINITY;
@@ -601,6 +632,7 @@ fn circle_gap_bound(
     for &[x, y, z, w] in points {
         let h = [x, y, z];
         w_min = w_min.min(w - w_error);
+        let Some(normal) = normal else { continue };
         let mut offset = 0.0;
         let mut magnitude = 0.0;
         for ((h, c), n) in h.into_iter().zip(centre).zip(normal) {

@@ -1361,8 +1361,8 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// can establish the missing arc of a closed conic. Other intersections are traced by the
     /// kernel from one vertex to the other ([`crate::kernel::intersection_between`], at the solid's
     /// tolerance; the vertices may lie off the surfaces by their own tolerance and by the
-    /// file's). Where two spline patches stop just short of meeting, a whole side of one
-    /// may serve if its gap to the other is proved over the entire edge.
+    /// file's). Where a spline stops just short of another surface, its whole side
+    /// may serve if the gap to that surface is proved over the entire edge.
     fn curve_from_faces(&mut self, id: u64, vs: u32, ve: u32) -> R<Mapped> {
         let faces = self.faces_using(id);
         let [fa, fb] = faces.as_slice() else {

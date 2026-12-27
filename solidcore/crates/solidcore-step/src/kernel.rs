@@ -503,15 +503,13 @@ pub(crate) fn intersection_between(
     Ok(Ok((record, held.interval)))
 }
 
-/// Where the trace fails because one spline ends just short of the other, use the
-/// whole side that best fits both vertices. Only a clamped patch has its control
-/// rows and columns as boundary curves. The opposite patch must also have a whole
-/// side there: the kernel bounds the gap over every span, including between samples,
-/// and checks that the boundary pcurve can be taken at the resulting tolerance.
+/// Where a spline stops just short of its neighbour, use the whole side that best
+/// fits both vertices and has a proved gap to the other surface over every span.
+/// Only a clamped patch has its control rows and columns as boundary curves.
 pub(crate) fn boundary_between(a: &Surface, b: &Surface, from: Vec3, to: Vec3, tol: f64) -> Option<(Curve, [f64; 2])> {
     use crate::assembly::{EDGE_GROWTH_RATIO, MAX_TOLERANCE};
     use crate::vec::Vec3Geom;
-    use k::pcurve::{SURFACE_GAP_MARGIN, boundary_covered};
+    use k::pcurve::{BOUNDARY_GAP_CAP, SURFACE_GAP_MARGIN, boundary_covered, boundary_iso};
 
     fn sides<T: Copy>(u: &[f64], v: &[f64], net: &[Vec<T>], make: impl Fn(Vec<f64>, Vec<T>) -> Curve) -> Option<[Curve; 4]> {
         if !(clamped_exactly(u, net.len()) && clamped_exactly(v, net.first()?.len())) {
@@ -526,17 +524,77 @@ pub(crate) fn boundary_between(a: &Surface, b: &Surface, from: Vec3, to: Vec3, t
         ])
     }
 
+    // If both the vertex fit and the gap tie, order the finite spline records
+    // themselves so swapping the faces still gives the same curve.
+    fn order(curve: &Curve) -> (&[f64], &[[f64; 3]], &[[f64; 4]]) {
+        match curve {
+            Curve::Spline { knots, points } => (knots, points, &[]),
+            Curve::RationalSpline { knots, homogeneous } => (knots, &[], homogeneous),
+            _ => (&[], &[], &[]),
+        }
+    }
+
+    let limit = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * tol);
+    let cap = BOUNDARY_GAP_CAP.min(limit / SURFACE_GAP_MARGIN);
+    let gap_to = |other: &Surface, curve: &Curve, interval| {
+        let surface = c::surface(other).ok()?;
+        let edge = c::curve(curve).ok()?;
+        match other {
+            // The pcurve builder treats a parallelogram as a plane. Compare
+            // directly with the original bilinear patch's finite side.
+            Surface::Spline { u_knots, v_knots, .. } if u_knots.len() == 4 && v_knots.len() == 4 => {
+                Some(boundary_iso(&surface, &edge, interval, cap).ok()??.gap)
+            }
+            Surface::Spline { .. } | Surface::RationalSpline { .. } => {
+                boundary_covered(&surface, &edge, interval, tol, SURFACE_GAP_MARGIN, limit).ok()?
+            }
+            // At a sphere's pole the longitude is indeterminate. Its radial bound needs no UVs.
+            Surface::Sphere { frame, radius } => k::sphere::curve_gap_bound(&edge, frame.origin, *radius),
+            Surface::Plane { .. } | Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Torus { .. } => {
+                // An analytic support has no control rows. Bound the entire
+                // spline against the surface over the same box as the trace.
+                let kernel = solidcore::kernel::Kernel::default();
+                let eval = k::SurfaceEval::new(&surface).ok()?;
+                let p = eval.project(c::vec3(from), None, cap)?;
+                let q = eval.project(c::vec3(to), Some(p), cap)?;
+                let domain = trace_box(other, &eval, p, q, from.dist(to))?;
+                let face = solidcore::surface::face_surface::face_surface(&kernel, &surface, None, domain, &[]).ok()?;
+                let made = solidcore::curve::from_parameters::from_parameters(&kernel, &edge, interval).ok()?;
+                let spline = made.curve.b_spline_base()?;
+                solidcore::query::curve_surface_gap::curve_surface_gap_bound_within(
+                    &kernel,
+                    &face.surface,
+                    &face.uv_domain,
+                    spline,
+                    interval,
+                    0.0,
+                    [cap, cap],
+                    false,
+                )
+                .ok()?
+            }
+            _ => None,
+        }
+    };
+
     // Each end must identify a distinct vertex, even on a very short edge.
     let half_chord = 0.5 * from.dist(to);
     let mut candidates = Vec::new();
     for (patch, other) in [(a, b), (b, a)] {
         let curves = match patch {
-            Surface::Spline { u_knots, v_knots, points } => sides(u_knots, v_knots, points, |knots, points| Curve::Spline { knots, points })?,
+            Surface::Spline { u_knots, v_knots, points } => sides(u_knots, v_knots, points, |knots, points| Curve::Spline { knots, points }),
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
-                sides(u_knots, v_knots, homogeneous, |knots, homogeneous| Curve::RationalSpline { knots, homogeneous })?
+                sides(u_knots, v_knots, homogeneous, |knots, homogeneous| {
+                    // The boundary proof likewise removes unit weights from the opposite side.
+                    if homogeneous.iter().all(|&[_, _, _, w]| w == 1.0) {
+                        return Curve::Spline { knots, points: homogeneous.into_iter().map(|[x, y, z, _]| [x, y, z]).collect() };
+                    }
+                    Curve::RationalSpline { knots, homogeneous }
+                })
             }
-            _ => return None,
+            _ => continue,
         };
+        let Some(curves) = curves else { continue };
         for curve in curves {
             let (Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. }) = &curve else { return None };
             let interval = [*knots.first()?, *knots.last()?];
@@ -551,17 +609,18 @@ pub(crate) fn boundary_between(a: &Surface, b: &Surface, from: Vec3, to: Vec3, t
             }
         }
     }
-    // Both sides can be within tolerance. The vertices pick the closer one.
-    // With no curve in the file, equally good choices are ambiguous.
-    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut choices = candidates.into_iter();
-    let (off, curve, interval, other) = choices.next()?;
-    if choices.next().is_some_and(|next| next.0 == off) {
-        return None;
-    }
-    let limit = MAX_TOLERANCE.min(EDGE_GROWTH_RATIO * tol);
-    let gap = boundary_covered(&c::surface(other).ok()?, &c::curve(&curve).ok()?, interval, tol, SURFACE_GAP_MARGIN, limit).ok()??;
-    (SURFACE_GAP_MARGIN * gap < limit).then_some((curve, interval))
+    candidates
+        .into_iter()
+        .filter_map(|(off, curve, interval, other)| {
+            let gap = gap_to(other, &curve, interval)?;
+            (gap <= cap && SURFACE_GAP_MARGIN * gap < limit).then_some((off, gap, curve, interval))
+        })
+        .min_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| order(&a.2).partial_cmp(&order(&b.2)).unwrap_or(std::cmp::Ordering::Equal))
+        })
+        .map(|(_, _, curve, interval)| (curve, interval))
 }
 
 /// Prove a closed conic from a loop's other edge lies on both analytic supports.

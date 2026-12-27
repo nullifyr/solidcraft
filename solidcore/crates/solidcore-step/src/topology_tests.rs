@@ -1270,10 +1270,26 @@ fn bulged_block(gap: f64, curveless: bool) -> p21::Exchange {
 
 /// Raise just the middle pole of the top at the front by `lift`, or leave the bottom out.
 fn bulged_shell(gap: f64, curveless: bool, lift: f64, open: bool) -> p21::Exchange {
+    bulged_shell_with_front(gap, curveless, lift, open, None, false)
+}
+
+/// With a planar front at y = 0, the roof and its front vertices start at y = short.
+/// Write the faces in either entity order, which determines the order of the trace's arguments.
+fn bulged_shell_with_front(gap: f64, curveless: bool, lift: f64, open: bool, plane: Option<f64>, front_first: bool) -> p21::Exchange {
     let (l, wd, h) = (40.0, 25.0, 12.0);
     let (xs, zs) = ([0.0, l / 2.0, l], [h, h + 6.0, h]);
     let mut w = W::default();
-    let corner = |i: usize| [if i & 1 == 0 { 0.0 } else { l }, if i & 2 == 0 { 0.0 } else { wd }, if i & 4 == 0 { 0.0 } else { h }];
+    let short = plane.unwrap_or(0.0);
+    let corner = |i: usize| {
+        let y = if i & 2 != 0 {
+            wd
+        } else if i & 4 != 0 {
+            short
+        } else {
+            0.0
+        };
+        [if i & 1 == 0 { 0.0 } else { l }, y, if i & 4 == 0 { 0.0 } else { h }]
+    };
     let vs: Vec<u64> = (0..8).map(|i| w.vertex(corner(i))).collect();
     let pts = |w: &mut W, ps: &[V]| ps.iter().map(|&p| format!("#{}", w.pt(p))).collect::<Vec<_>>().join(",");
     // A B-spline surface of degree (du, dv) with one span each way, its poles in rows along u.
@@ -1285,10 +1301,13 @@ fn bulged_shell(gap: f64, curveless: bool, lift: f64, open: bool) -> p21::Exchan
             n = dv + 1
         ))
     };
-    let mut roof = xs.iter().zip(zs).map(|(&x, z)| vec![[x, 0.0, z + gap], [x, wd, z + gap]]).collect::<Vec<_>>();
+    let mut roof = xs.iter().zip(zs).map(|(&x, z)| vec![[x, short, z + gap], [x, wd, z + gap]]).collect::<Vec<_>>();
     roof[1][0][2] += lift;
     let top = surface(&mut w, (2, 1), &roof);
-    let front = surface(&mut w, (2, 1), &xs.iter().zip(zs).map(|(&x, z)| vec![[x, 0.0, 0.0], [x, 0.0, z]]).collect::<Vec<_>>());
+    let front = plane.is_none().then(|| {
+        let grid = xs.iter().zip(zs).map(|(&x, z)| vec![[x, 0.0, 0.0], [x, 0.0, z]]).collect::<Vec<_>>();
+        surface(&mut w, (2, 1), &grid)
+    });
     let back = surface(&mut w, (1, 2), &[xs.map(|x| [x, wd, 0.0]).to_vec(), xs.iter().zip(zs).map(|(&x, z)| [x, wd, z]).collect()]);
     let mut edges: std::collections::HashMap<(usize, usize), u64> = Default::default();
     let mut edge = |w: &mut W, a: usize, b: usize| {
@@ -1297,7 +1316,7 @@ fn bulged_shell(gap: f64, curveless: bool, lift: f64, open: bool) -> p21::Exchan
             let (pa, pb) = (corner(key.0), corner(key.1));
             if pa[2] == h && pb[2] == h && pa[1] == pb[1] {
                 // the two top edges along x: the parabola, or no curve
-                if pa[1] == 0.0 && curveless {
+                if pa[1] == short && curveless {
                     return w.add(format!("EDGE_CURVE('',#{},#{},$,.T.)", vs[key.0], vs[key.1]));
                 }
                 let poles = pts(w, &xs.iter().zip(zs).map(|(&x, z)| [x, pa[1], z]).collect::<Vec<_>>());
@@ -1310,14 +1329,18 @@ fn bulged_shell(gap: f64, curveless: bool, lift: f64, open: bool) -> p21::Exchan
     };
     // Each face's corners (index x + 2y + 4z) counterclockwise about its outward normal.
     let mut faces = Vec::new();
-    for (cs, n, x, named) in [
+    let mut sides = [
         ([0, 2, 3, 1], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], None),
         ([4, 5, 7, 6], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], Some(top)),
-        ([0, 1, 5, 4], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], Some(front)),
+        ([0, 1, 5, 4], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], front),
         ([2, 6, 7, 3], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], Some(back)),
         ([0, 4, 6, 2], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], None),
         ([1, 3, 7, 5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], None),
-    ] {
+    ];
+    if front_first {
+        sides.swap(1, 2);
+    }
+    for (cs, n, x, named) in sides {
         let oes: Vec<u64> = (0..4).map(|k| edge(&mut w, cs[k], cs[(k + 1) % 4])).collect();
         let bound = w.bound(&oes, true, true);
         let s = named.unwrap_or_else(|| w.plane(corner(cs[0]), n, x));
@@ -1370,6 +1393,66 @@ fn an_edge_with_no_curve_whose_vertices_lie_off_a_face_is_traced_from_where_its_
         refused.iter().any(|n| n.contains("an edge with no curve whose faces do not meet along it") && n.contains("off a face's surface")),
         "{refused:?}"
     );
+}
+
+fn check_bulged_edge(lift: f64, plane: Option<f64>, expected: f64) {
+    for front_first in [false, true] {
+        let volume = |curveless| {
+            let ex = bulged_shell_with_front(0.0, curveless, lift, false, plane, front_first);
+            let read = read_solids_with(&ex, &FoldedTrims);
+            assert!(read.failures.is_empty(), "{plane:?} {front_first} {curveless}: {:?}", read.failures);
+            assert_eq!(read.solids.len(), 1);
+            let solid = &read.solids[0];
+            assert!(!solid.sheet, "{:?}", solid.notes);
+            assert_eq!(counts(&solid.brep)[2..], [6, 12, 8]);
+            solidcore_ops::record_check::validate(&solid.brep).unwrap();
+            let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
+            assert!(body.is_manifold_solid().unwrap());
+            body.mass_properties(1e-8).unwrap().volume
+        };
+        let control = volume(false);
+        assert!((control - expected).abs() <= 1e-8 * expected, "{control} vs {expected}");
+        let rebuilt = volume(true);
+        assert!((rebuilt - control).abs() <= 1e-8 * expected, "{rebuilt} vs {control}");
+    }
+}
+
+#[test]
+fn a_curveless_spline_edge_with_exact_corners_can_bow_between_them() {
+    // A 0.0004 pole lift gives a 0.0002 bow. Its quadratic basis averages 1/3
+    // along the front, and its effect falls linearly to zero at the back.
+    let lift = 4e-4;
+    check_bulged_edge(lift, None, 40.0 * 25.0 * (14.0 + lift / 6.0));
+    let beyond = read_solids_with(&bulged_shell(0.0, true, 0.004, false), &FoldedTrims);
+    assert!(beyond.solids.iter().all(|s| s.sheet));
+    assert!(beyond.failures.iter().any(|f| f.message.contains("an edge with no curve whose faces do not meet along it")));
+}
+
+#[test]
+fn a_curveless_spline_edge_just_short_of_a_plane_closes_in_either_face_order() {
+    check_bulged_edge(0.0, Some(2e-4), 40.0 * 25.0 * 14.0);
+}
+
+#[test]
+fn a_curveless_spline_edge_to_a_spheres_pole_must_stay_close_over_the_whole_arc() {
+    let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let sphere = BSurface::Sphere { frame, radius: 10.0 };
+    // A quarter circle 0.0002 mm outside the sphere, then the same ends with
+    // the middle pole moved far enough to leave the boundary tolerance.
+    let r = 10.0002;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let row = |x, z, weight| [1.0, 1.5].map(|s| [s * x * weight, 0.0, s * z * weight, weight]).to_vec();
+    for bow in [0.0, 0.01] {
+        let patch = BSurface::RationalSpline {
+            u_knots: vec![0., 0., 0., 1., 1., 1.],
+            v_knots: vec![0., 0., 1., 1.],
+            homogeneous: vec![row(r, 0., 1.), row(r + bow, r, w), row(0., r, 1.)],
+        };
+        for (a, b) in [(&patch, &sphere), (&sphere, &patch)] {
+            let found = crate::kernel::boundary_between(a, b, v3([r, 0., 0.]), v3([0., 0., r]), 1e-5);
+            assert_eq!(found.is_some(), bow == 0.0);
+        }
+    }
 }
 
 #[test]

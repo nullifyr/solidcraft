@@ -341,7 +341,7 @@ const MAX_EDGE_TOLERANCE: f64 = 1e3;
 /// boundary: exporter rounding (the reference files are 2e-5 to 7.5e-5 mm off), not a different
 /// curve. A straight edge across a patch whose boundary is a quadratic 0.016 mm away is another
 /// curve, and gets the kernel's pcurve.
-const BOUNDARY_GAP_CAP: f64 = 1e-3;
+pub const BOUNDARY_GAP_CAP: f64 = 1e-3;
 /// An edge's tolerance over its largest distance from a face's surface: a pcurve is accepted
 /// within half its edge's tolerance ([`pcurves_within`]), as SMLib's zone tolerance is half the
 /// record's, so a tolerance that covers a gap goes past twice it.
