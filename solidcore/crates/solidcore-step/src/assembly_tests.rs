@@ -380,6 +380,14 @@ fn meridian_pcurve(u: f64) -> Option<Curve2> {
     Some(Curve2::Spline { knots: vec![-1.0, -1.0, 1.0, 1.0], points: vec![[u, -1.0], [u, 1.0]] })
 }
 
+/// Evaluate the meridians on the unit sphere's quarter grid.
+fn retraced_line(edges: &[EdgeB], uses: &[(u32, bool)], pcs: &[Option<Curve2>]) -> bool {
+    let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let sphere = BSurface::Sphere { frame, radius: 1.0 };
+    let (form, _) = crate::kernel::form::surface_within(&sphere, [[0.0, TAU], [-FRAC_PI_2, FRAC_PI_2]], 1e-6).unwrap();
+    super::retraced_line(edges, uses, pcs, &form, 1e-6)
+}
+
 #[test]
 fn a_sphere_lune_keeps_both_meridians_without_requesting_trims() {
     struct NoTrims;
@@ -406,6 +414,59 @@ fn two_arcs_given_the_same_straight_pcurve_retrace_it() {
     let mut asm = Assembly::new(1e-6, None);
     let uses = lune_meridians(&mut asm);
     assert!(retraced_line(&asm.edges, &uses, &[meridian_pcurve(1.0), meridian_pcurve(1.0)]));
+}
+
+#[test]
+fn a_retrace_accepts_rounded_arc_ends_but_keeps_distinct_trims() {
+    let mut asm = Assembly::new(1e-6, None);
+    let uses = lune_meridians(&mut asm);
+    for u in [1e-8, 1e-6, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0] {
+        assert!(!retraced_line(&asm.edges, &uses, &[meridian_pcurve(0.0), meridian_pcurve(u)]), "meridian {u}");
+    }
+
+    let cylinder = whole_cylinder_of(5.0);
+    let line = |p, q| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![p, q] });
+    let rim = line([0.0, 0.5], [2.0, 0.5]);
+    let retraces = |a, b| super::retraced_line(&asm.edges, &uses, &[a, b], &cylinder, asm.pcurve_tolerance());
+    // The quarter arc's speed at its ends is sqrt(2) R mm per parameter unit.
+    let du = 1e-7 / (5.0 * std::f64::consts::SQRT_2);
+    assert!(retraces(rim.clone(), line([du, 0.5000005], [2.0 - du, 0.5000005])));
+    assert!(!retraces(line([0.0, 0.0], [0.0, 1.0]), line([4.0, 0.0], [4.0, 1.0])));
+    let curved = Some(Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.5], [1.0, 0.6], [2.0, 0.5]] });
+    assert!(!retraces(curved.clone(), curved.clone()));
+    for other in [
+        line([0.0, 0.6], [2.0, 0.6]), // opposite side
+        line([0.0, 0.5], [1.0, 0.5]), // short
+        line([1.0, 0.5], [3.0, 0.5]), // shifted
+        line([0.5, 0.5], [1.5, 0.5]), // contained
+        line([2.0, 0.5], [0.0, 0.5]), // same direction in loop order
+        line([4.0, 0.5], [2.0, 0.5]), // other half of the rim
+        line([0.0, 0.4], [2.0, 0.6]), // crossing
+        line([0.0, 0.5], [2.0, 0.6]), // one end apart
+        line([1.0, 0.5], [1.0, 0.5]),
+        line([f64::NAN, 0.5], [2.0, 0.5]),
+        line([0.0, 0.5], [f64::INFINITY, 0.5]),
+        None,
+        curved,
+        Some(Curve2::RationalSpline { knots: vec![0.0, 0.0, 1.0, 1.0], homogeneous: vec![[0.0, 0.5, 1.0], [2.0, 0.5, 1.0]] }),
+    ] {
+        assert!(!retraces(rim.clone(), other.clone()), "{other:?}");
+    }
+    let frame = Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let analytic = BSurface::Cylinder { frame, radius: 5.0 };
+    let seam = [line([0.0, 0.0], [0.0, 1.0]), line([TAU, 0.0], [TAU, 1.0])];
+    assert!(!super::retraced_line(&asm.edges, &uses, &seam, &analytic, asm.pcurve_tolerance()));
+    assert!(!retraces(rim, line([0.0, 0.500002], [2.0, 0.500002])));
+
+    // The two lines are 0.5 nm apart at both ends and the midpoint, but
+    // the surface stretches their gap tenfold at the first interior knot.
+    let patch = BSurface::Spline {
+        u_knots: vec![0.0, 0.0, 0.25, 0.5, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: [(0.0, 1.0), (0.25, 10.0), (0.5, 1.0), (1.0, 1.0)].into_iter().map(|(x, h)| vec![[x, 0.0, 0.0], [x, h, 0.0]]).collect(),
+    };
+    let across = [line([0.0, 0.5], [1.0, 0.5]), line([0.0, 0.5000005], [1.0, 0.5000005])];
+    assert!(!super::retraced_line(&asm.edges, &uses, &across, &patch, asm.pcurve_tolerance()));
 }
 
 /// The spline constructors refuse what no spline is: knots that decrease or leave no domain,

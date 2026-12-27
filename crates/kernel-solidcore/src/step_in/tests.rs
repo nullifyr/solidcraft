@@ -13952,6 +13952,50 @@ fn a_pocket_whose_curved_wall_is_a_lens_between_two_arcs_imports_closed() {
     assert!((m.area - area).abs() < 1e-4, "area {} vs {area}", m.area);
 }
 
+/// Round only the two end controls of the top arc, leaving the shared vertices and floor arc
+/// alone. The file allows 1e-6 mm. Even moving the whole rim that far changes the lens area
+/// by at most its length times that displacement, well inside the original 1e-4 mm² budget.
+#[test]
+fn pocket_lens_wall_survives_rounding_of_the_top_arc() {
+    let file = include_str!("../../../../tests/step-regressions/pocket_lens_wall.step");
+    for (dy, dz) in [(0.0, 1e-8), (0.0, 1e-7), (0.0, 5e-7), (1e-7, 0.0), (1e-7, 5e-7)] {
+        let mut text = file.to_owned();
+        for (id, x) in [(12, "15.0"), (16, "5.0")] {
+            let start = format!("#{id}=CARTESIAN_POINT('',({x},");
+            let old = format!("{start}10.0,1.99");
+            assert!(text.contains(&old));
+            text = text.replace(&old, &format!("{start}{},{}", 10.0 + dy, 1.99 + dz));
+        }
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{dy}, {dz}: {:?}", imp.warnings);
+        let part = &imp.bodies[0];
+        assert!(part.closed && part.body.is_manifold_solid().unwrap(), "{dy}, {dz}: {:?}", imp.warnings);
+        let m = measure(&part.body).unwrap();
+        assert_eq!(m.faces, 8, "{dy}, {dz}: {:?}", imp.warnings);
+        assert!((m.area - 960.2).abs() < 1e-4, "{dy}, {dz}: area {} {:?}", m.area, imp.warnings);
+    }
+}
+
+/// A second read exposes any growth of the first read's vertex tolerances, since the
+/// writer promotes the largest one to the next file's uncertainty. Losing the wall
+/// changes the area and face count even though the volume stays the same.
+#[test]
+fn pocket_lens_wall_survives_two_step_round_trips() {
+    let mut imp = step_import(include_str!("../../../../tests/step-regressions/pocket_lens_wall.step")).unwrap();
+    for pass in 1..=2 {
+        // A distinct header keeps the second import out of the first one's cache.
+        let text = step_export(&[&imp.bodies[0].body], &format!("pocket {pass}")).unwrap();
+        imp = step_import(&text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "pass {pass}: {:?}", imp.warnings);
+        let part = &imp.bodies[0];
+        assert!(part.closed && part.body.is_manifold_solid().unwrap(), "pass {pass}: {:?}", imp.warnings);
+        let m = measure(&part.body).unwrap();
+        assert_eq!(m.faces, 8, "pass {pass}: {:?}", imp.warnings);
+        assert!((m.area - 960.2).abs() < 1e-4, "pass {pass}: area {}", m.area);
+        assert!((m.volume - (800.0 - 0.25 * std::f64::consts::PI)).abs() < 1e-6, "pass {pass}: volume {}", m.volume);
+    }
+}
+
 /// An import store held in memory, counting its reads and hits ([`super::store`]).
 #[derive(Default)]
 struct MemoryStore {

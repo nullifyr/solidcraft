@@ -143,7 +143,14 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
                     let mut cover = vertex_cover(gap, stated);
                     if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
                         let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
-                        cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
+                        // Apply the growth margin only to a gap the vertex does not already
+                        // cover. STEP exports the largest local tolerance as the next file's
+                        // uncertainty: padding an already covered end widens every edge on
+                        // the next read, enough to merge the two arcs of a narrow wall.
+                        let face_gap = s.dist(p);
+                        if CHECKED_GAP_FACTOR * face_gap > x.tolerance {
+                            cover = cover.max(vertex_cover(face_gap, stated.max(edge_gap)));
+                        }
                         // The least record tolerance the check takes for the gap from the curve's
                         // end: the kernel's zone is half of it.
                         let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
@@ -2793,14 +2800,16 @@ impl<'t> Assembly<'t> {
         }
 
         // A loop of two edges between the same two vertices whose closed forms are one straight
-        // (u, v) line out and back encloses no (u, v) area: each edge was given the line because
+        // (u, v) line out and back encloses at most rounding noise: each edge was given the line because
         // it lies within its tolerance of it, and a tolerance raised to cover a gap to a
         // neighbouring face may be wider than the face (a lens between two arcs on a cylinder).
         // The kernel makes those two pcurves from the edges' own curves instead
         // ([`retraced_line`]). Without a kernel the face is refused as before.
+        let mut retraced = HashSet::new();
         if self.trims.is_some() && !wound {
             for (l, es) in exact.iter_mut().zip(&edge_loops) {
-                if retraced_line(&self.edges, es, l) {
+                if retraced_line(&self.edges, es, l, &surface, fit) {
+                    retraced.extend(es.iter().map(|&(e, _)| e));
                     l.fill(None);
                 }
             }
@@ -2835,7 +2844,7 @@ impl<'t> Assembly<'t> {
                             .ok_or_else(|| unsupported("a face on an unbounded surface without closed-form pcurves"))?,
                     },
                 };
-                Some(trims.trims(&self.trim_face(&label, form.as_ref(), domain, &edge_loops, exact)?)?)
+                Some(trims.trims(&self.trim_face(&label, form.as_ref(), domain, &edge_loops, exact, &retraced)?)?)
             }
             _ => None,
         };
@@ -3294,6 +3303,7 @@ impl<'t> Assembly<'t> {
         domain: [[f64; 2]; 2],
         edge_loops: &[Vec<(u32, bool)>],
         exact: Vec<Vec<Option<Curve2>>>,
+        retraced: &HashSet<u32>,
     ) -> R<TrimFace<'s>> {
         let (mut edge_at, mut vertex_at) = (HashMap::new(), HashMap::new());
         let (mut edges, mut vertices, mut vertex_tolerances) = (Vec::new(), Vec::new(), Vec::new());
@@ -3323,7 +3333,11 @@ impl<'t> Assembly<'t> {
                             None => (&edge.curve, None, edge.interval),
                         };
                         let i = index(edges.len())?;
-                        edges.push(TrimEdge { curve, nurbs, interval, vertices: ends, tolerance: edge.pcurve_tolerance });
+                        // A neighbouring face's gap allowed the straight line in the
+                        // first place. Fit the replacement on this face at its own
+                        // precision, keeping the edge's tolerance in the body.
+                        let tolerance = if retraced.contains(&e) { self.pcurve_tolerance() } else { edge.pcurve_tolerance };
+                        edges.push(TrimEdge { curve, nurbs, interval, vertices: ends, tolerance });
                         edge_at.insert(e, i);
                         i
                     }
@@ -3633,9 +3647,9 @@ const SEAM_SLIVER: f64 = 1e-3;
 /// one straight (u, v) line and back along the same line: two distinct edges between the same
 /// two distinct vertices, at least one of them not a straight 3D line (two straight edges between
 /// the same vertices are one line, and so is their closed form), each pcurve a straight line, and
-/// the second matching the first at both ends in reverse loop order. Such a loop encloses no
-/// (u, v) area. Two uses round a period (two half circles of one rim) run the same way.
-fn retraced_line(edges: &[EdgeB], uses: &[(u32, bool)], pcurves: &[Option<Curve2>]) -> bool {
+/// the second matching the first in reverse loop order to the fitting accuracy. Two uses
+/// round a period (two half circles of one rim) run the same way.
+fn retraced_line(edges: &[EdgeB], uses: &[(u32, bool)], pcurves: &[Option<Curve2>], surface: &BSurface, fit: f64) -> bool {
     let ([(a, fa), (b, fb)], [Some(pa), Some(pb)]) = (uses, pcurves) else { return false };
     let (Some(ea), Some(eb)) = (edges.get(*a as usize), edges.get(*b as usize)) else { return false };
     let ends = |e: &EdgeB, forward: bool| {
@@ -3646,22 +3660,50 @@ fn retraced_line(edges: &[EdgeB], uses: &[(u32, bool)], pcurves: &[Option<Curve2
     if a == b || s == t || s2 != t || t2 != s || (matches!(ea.curve, BCurve::Line { .. }) && matches!(eb.curve, BCurve::Line { .. })) {
         return false;
     }
-    // Compare the straight segments in loop order. Matching both ends in reverse
-    // bounds the gap everywhere by linear interpolation. At a sphere's poles two
-    // meridians share both vertices but have different u coordinates.
+    // Compare the straight segments in loop order.
     let segment = |pc: &Curve2, forward: bool| {
         let Curve2::Spline { knots, points } = pc else { return None };
         let [p, q] = points.as_slice() else { return None };
         (knots.len() == 4).then_some(if forward { [*p, *q] } else { [*q, *p] })
     };
     let (Some([p, q]), Some([r, s])) = (segment(pa, *fa), segment(pb, *fb)) else { return false };
-    // Use the pcurve projection's parameter padding per axis, independent of the
-    // raised 3D edge tolerances that can cover the whole face.
-    let same_span = |a: f64, b: f64, c: f64, d: f64| {
-        let pad = 1e-9 * (1.0 + (b - a).abs().max((d - c).abs()));
-        pad.is_finite() && (a - d).abs() <= pad && (b - c).abs() <= pad
-    };
-    (q[0] - p[0]) * (s[0] - r[0]) + (q[1] - p[1]) * (s[1] - r[1]) < 0.0 && same_span(p[0], q[0], r[0], s[0]) && same_span(p[1], q[1], r[1], s[1])
+    if !((q[0] - p[0]) * (s[0] - r[0]) + (q[1] - p[1]) * (s[1] - r[1]) < 0.0) {
+        return false;
+    }
+    // Each end comes from its own curve, so compare on the face in mm, using the
+    // fit, never the raised edge tolerances. At a pole the ends alone cannot
+    // distinguish meridians. Check the middle too, and keep the same lift in UV:
+    // opposite sides of a seam coincide in 3D along their entire length.
+    let Ok(on) = SurfaceEval::new(surface) else { return false };
+    let mid = |a: [f64; 2], b: [f64; 2]| [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
+    for (a, b) in [(p, s), (q, r), (mid(p, q), mid(r, s))] {
+        let Some((x, y)) = on.point(a).zip(on.point(b)) else { return false };
+        if !(x.dist(y) <= fit) {
+            return false;
+        }
+    }
+    let shift = [(p[0] - s[0]).abs().max((q[0] - r[0]).abs()), (p[1] - s[1]).abs().max((q[1] - r[1]).abs())];
+    if shift.into_iter().zip(on.domain().period).any(|(gap, period)| period.is_some_and(|turn| gap >= 0.5 * turn)) {
+        return false;
+    }
+    // Along a collapsed direction even a distinct meridian can be within
+    // the fit. Only allow the projection's parameter roundoff there.
+    if shift.into_iter().any(|gap| gap > 1e-9) {
+        for uv in [p, q, r, s] {
+            let Ok(pole) = on.pole_if_certified(uv, fit) else { return false };
+            if pole.into_iter().zip(shift).any(|(collapsed, gap)| collapsed && gap > 1e-9) {
+                return false;
+            }
+        }
+    }
+    // On a plane the endpoint gaps bound the whole segment by linearity.
+    // On a spline (including a quadric's exact form), bound the displacement
+    // between the two lines over every span, including between the samples.
+    if matches!(surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. }) {
+        return true;
+    }
+    let Some((before, after)) = points_box(pa).zip(points_box(pb)) else { return false };
+    move_bound(&on, before, after, shift).is_some_and(|bound| bound <= fit)
 }
 
 /// The control points of `pcurve` in (u, v), a rational one's divided out (none of weight 0).

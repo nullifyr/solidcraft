@@ -13870,6 +13870,10 @@ impl Trims for DroppedOnForm {
 /// `cubic`: each arc two cubic Bézier quarters (off the cylinder by a little), else an exact
 /// rational quadratic on the cylinder.
 fn lens_plate(cubic: bool) -> p21::Exchange {
+    lens_plate_with_rounded_ends(cubic, 0.0, 0.0)
+}
+
+fn lens_plate_with_rounded_ends(cubic: bool, dy: f64, dz: f64) -> p21::Exchange {
     let (l, t, cx, cy, r, d) = (20.0, 2.0, 10.0, 10.0, 5.0, 0.02);
     let m = t - d / 2.0;
     let mut w = W::default();
@@ -13883,7 +13887,13 @@ fn lens_plate(cubic: bool) -> p21::Exchange {
         } else {
             vec![[r, 0.0], [r, r], [0.0, r], [-r, r], [-r, 0.0]]
         };
-        let ids: Vec<u64> = xy.iter().map(|&[x, y]| w.pt([cx + x, cy + y, z(y)])).collect();
+        let ids: Vec<u64> = xy
+            .iter()
+            .map(|&[x, y]| {
+                let end = sign > 0.0 && y == 0.0;
+                w.pt([cx + x, cy + y + if end { dy } else { 0.0 }, z(y) + if end { dz } else { 0.0 }])
+            })
+            .collect();
         let curve = if cubic {
             w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,3,4),(0.,0.5,1.),.UNSPECIFIED.)", list(&ids)))
         } else {
@@ -13956,6 +13966,31 @@ fn lens_plate(cubic: bool) -> p21::Exchange {
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
     w.file_with_uncertainty(&[solid], 1e-6)
+}
+
+/// The plane gaps are 0.01 mm. Neither may set the accuracy used to fit the two
+/// arcs on the cylinder, even with independently rounded ends on the upper one.
+#[test]
+fn a_lens_wall_fits_both_rounded_arcs_at_the_faces_accuracy() {
+    struct CheckFit;
+    impl Trims for CheckFit {
+        fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            if matches!(face.surface, BSurface::Cylinder { .. }) {
+                assert_eq!(face.edges.len(), 2);
+                assert!(face.loops.iter().flatten().all(|u| u.pcurve.is_none()), "{:?}", face.loops);
+                assert!(face.edges.iter().all(|e| e.tolerance == face.tolerance), "{:?}", face.edges);
+            }
+            solidcore_ops::pcurve::KernelTrims.trims(face)
+        }
+    }
+    for (dy, dz) in [(1e-7, 0.0), (1e-7, 5e-7)] {
+        let s = one_solid_with(&lens_plate_with_rounded_ends(false, dy, dz), &CheckFit);
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        assert!(body.is_manifold_solid().unwrap());
+        assert_eq!(s.brep.faces.len(), 8);
+        let mass = body.mass_properties(1e-8).unwrap();
+        assert!((mass.area - 960.2).abs() < 1e-4, "area {}", mass.area);
+    }
 }
 
 /// A pocket's curved wall that is a lens between two arcs on the cylinder, both a step's depth
