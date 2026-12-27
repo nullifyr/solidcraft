@@ -1330,7 +1330,11 @@ pub(crate) fn with_export_writer(app: &SolveApp, name: &str, params: &mut Value)
 /// Both STEP menu entries use the same whole-body picks for the suggested name and the file.
 /// Capture them together before opening the save picker.
 fn export_target(app: &SolveApp, ext: &str) -> (String, Vec<String>) {
-    let bodies = if ext == "step" { crate::context_menu::sel_bodies(app) } else { Vec::new() };
+    let bodies = if ext == "step" && !app.session.all_bodies_selected() {
+        crate::context_menu::sel_bodies(app).into_iter().filter(|name| app.session.body_visible(name)).collect()
+    } else {
+        Vec::new()
+    };
     let body = bodies.first().cloned().or_else(|| crate::export_name::first_body(app));
     let name = crate::export_name::offered(app, body.as_deref(), &app.session.doc.name);
     (format!("{name}.{ext}"), bodies)
@@ -4772,6 +4776,57 @@ mod header_report_tests {
         export_step(&mut h.app, false, true, 0);
         crate::file_picker::tick(&mut h.app, &h.ctx);
         assert_eq!(h.app.file_load.current_request().unwrap().options["bodies"], json!(["Cap"]));
+        h.settle();
+    }
+
+    #[test]
+    fn file_menu_step_export_ignores_hidden_selected_body() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("Part", 0), ("Fixture", 10)] {
+            h.app.run("solid.box", json!({"body_name":name,"length":2,"width":3,"height":4,"corner":[x,0,0],"operation":"new"})).unwrap();
+        }
+        h.app.preferences.cadmpeg_export = false;
+        // Hiding a selected body leaves it selected; neither STEP entry may export only the hidden body.
+        h.app.run("select.set", json!({"items":[{"type":"body","name":"Fixture"}]})).unwrap();
+        h.app.session.visibility.hidden_bodies.push("Fixture".into());
+
+        for (visible_only, expected) in [(true, &["Part"][..]), (false, &["Part", "Fixture"][..])] {
+            h.app.preferences.export_visible_only = visible_only;
+            let path = h.dir.join(format!("hidden-{visible_only}.step"));
+            let target = path.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(target.clone())))));
+            run_file_row(&mut h.app, "file.export_step");
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            let options = &h.app.file_load.current_request().unwrap().options;
+            assert!(!options.contains_key("bodies"));
+            assert_eq!(options.get("visible_only").and_then(Value::as_bool), visible_only.then_some(true));
+            h.frames(3);
+            h.settle();
+
+            let step = std::fs::read_to_string(path).unwrap();
+            assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), expected.len());
+            for name in expected {
+                assert!(step.contains(&format!("MANIFOLD_SOLID_BREP('{name}',")), "missing {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn file_menu_step_export_omits_bodies_when_all_bodies_selected() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 10)] {
+            h.app.run("solid.box", json!({"body_name":name,"length":2,"width":3,"height":4,"corner":[x,0,0],"operation":"new"})).unwrap();
+        }
+        h.app.session.clear_selection();
+        h.app.session.selection_all_bodies = true;
+        assert!(h.app.session.all_bodies_selected());
+        let path = h.dir.join("all-bodies.step");
+        let target = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(target.clone())))));
+        run_file_row(&mut h.app, "file.export_step");
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        let options = &h.app.file_load.current_request().unwrap().options;
+        assert!(!options.contains_key("bodies"));
         h.settle();
     }
 
