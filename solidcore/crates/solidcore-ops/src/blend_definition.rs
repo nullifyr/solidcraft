@@ -6,6 +6,7 @@
 use solidcore::kernel::Kernel;
 use solidcore::surface::procedural_blend::convert::{
     adopt_definitions, adopt_unchecked_definitions, face_definition, offset_record_bound,
+    offset_record_bound_as_read,
 };
 use solidcore::{Brep, SolidError};
 use solidcore_record::brep::blend::{BlendDefinition, OffsetDefinitionRecord};
@@ -82,6 +83,28 @@ pub fn offset_bound(
     })
 }
 
+/// The bound to write for the offset face `definition` whose net goes to a record as `net`,
+/// through arrays that carry a rational net's points divided by their weights: one that holds for
+/// the numbers a reader of them has (`offset_record_bound_as_read`).
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a net that is no spline; [`Error::Cancelled`].
+pub fn offset_bound_as_read(
+    definition: &OffsetDefinitionRecord,
+    net: &solidcore_record::brep::Surface,
+) -> Result<f64> {
+    let net = solidcore_convert::blend::net(net).ok_or(Error::Argument)?;
+    let solidcore::surface::procedural_blend::record::FaceDefinition::Offset(definition) =
+        solidcore_convert::blend::blend(&BlendDefinition::Offset(Box::new(definition.clone())))
+    else {
+        return Err(Error::Argument);
+    };
+    crate::session::run("offset_bound_as_read", |k| {
+        offset_record_bound_as_read(k, &definition, &net)
+    })
+}
+
 /// [`adopt`] for faces built with "Certify geometry" off: a procedural blend is given its
 /// definition with its stated bound, marked and never refused for want of a proof
 /// (`adopt_unchecked_definitions`); any other definition as [`adopt`] gives it.
@@ -118,8 +141,10 @@ pub enum FaceProof {
 
 impl crate::session::Answer for Vec<(usize, FaceProof)> {}
 
-/// Whether face `f` of `b` is a blend, or an offset sheet, built with "Certify geometry" off.
-fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
+/// Whether face `f` of `b` is a blend, or an offset sheet, built with "Certify geometry" off;
+/// or a weld bead's face in a shaped end's zone, whose bound is stated, never proved
+/// ([`is_unproved_bead`]).
+pub(crate) fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
     Ok(b.face(f)?.surface.as_ref().is_some_and(|s| {
         matches!(
             s.kind(),
@@ -127,13 +152,22 @@ fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<b
         ) || s
             .offset_definition()
             .is_some_and(solidcore::surface::offset_definition::OffsetDefinition::is_uncertified)
+            || is_unproved_bead(s)
     }))
+}
+
+/// Whether `s` is a weld bead's face in a shaped end's zone: its net sampled, its bound stated
+/// ([`solidcore::blend::foot_blend::FootBlendDefinition::is_uncertified`]).
+fn is_unproved_bead(s: &solidcore::surface::surface::Surface) -> bool {
+    s.procedural_blend()
+        .and_then(|b| b.foot_blend())
+        .is_some_and(solidcore::blend::foot_blend::FootBlendDefinition::is_uncertified)
 }
 
 impl crate::body::Body {
     /// The body's faces (indices in its face order, which a record's import keeps) that are
-    /// blends or offset sheets built with "Certify geometry" off: their bounds sampled, not
-    /// proved.
+    /// blends or offset sheets built with "Certify geometry" off, and weld beads' faces in
+    /// shaped ends' zones: their bounds sampled, not proved.
     ///
     /// # Errors
     ///
@@ -153,7 +187,8 @@ impl crate::body::Body {
     /// Proves the body's blends built with "Certify geometry" off, `faces` of them (indices in
     /// the body's face order) or every one, certified whatever the calling thread's setting:
     /// each within its stated bound, or failing that within a looser bound it then carries; a
-    /// face neither proves keeps its bound and its mark. The geometry is not changed, and
+    /// face neither proves keeps its bound and its mark. A weld bead's face in a shaped end's
+    /// zone has no proof: it is [`FaceProof::NotProved`]. The geometry is not changed, and
     /// nothing is refused (docs/definitions-and-certificates.md §4.7). Gives each face looked at,
     /// in order, with what its proof gave.
     ///
@@ -170,6 +205,11 @@ impl crate::body::Body {
                 let Some(surface) = b.face_mut(f)?.surface.as_mut() else {
                     continue;
                 };
+                // a bead's shaped end: no proof of its net is made
+                if is_unproved_bead(surface) {
+                    out.push((i, FaceProof::NotProved));
+                    continue;
+                }
                 // an offset sheet built with the setting off is proved against its definition
                 let sheet = surface.prove_offset_in_place(k)?;
                 let proof = if let Some(proof) = sheet {
