@@ -12218,6 +12218,15 @@ fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
     for (axis, expected) in [4.5, 0.0, expected_z].iter().enumerate() {
         assert!((c[axis].as_f64().unwrap() - expected).abs() < 1e-5, "{body}");
     }
+
+    // This predates the cone change but its cylindrical ends already followed the face.
+    let mut saved = reopen_before_axial_cone_start(&s);
+    let (saved_lo, saved_hi, saved_volume) = z_span_and_volume(&mut saved, "Probe");
+    assert!((saved_lo - lo).abs() < 1e-6 && (saved_hi - hi).abs() < 1e-6 && (saved_volume - volume).abs() < 1e-5);
+    let faces = run(&mut saved, "model.faces", json!({"body": "Probe"}));
+    let curved = faces["faces"].as_array().unwrap().iter().filter(|f| f["area"].as_f64().is_some_and(|a| (a - expected_area).abs() < 1e-5)).count();
+    assert_eq!(curved, 2, "{faces}");
+
     run(
         &mut s,
         "solid.extrude",
@@ -12252,6 +12261,59 @@ fn extrude_from_a_cone_along_its_axis_adds_the_full_sweep() {
     let added = bodies[0]["volume_mm3"].as_f64().unwrap() - before;
     assert!((added - 3.0).abs() < 1e-6, "added {added} mm³, expected 3 mm³; {warning}");
     assert!(!warning.contains("From Object starts on a plane"), "{warning}");
+
+    let mut fresh = Session::opened(solidcraft_doc::format::read(&s.doc.to_json()).unwrap(), None);
+    assert!((volume(&mut fresh) - before - 3.0).abs() < 1e-6);
+    let mut saved = reopen_before_axial_cone_start(&s);
+    let legacy_added = 2.883_671_457;
+    assert!((volume(&mut saved) - before - legacy_added).abs() < 1e-6);
+    let warning = saved.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(warning.contains("the design was saved before the start followed the cone"), "{warning}");
+    let feature = saved.doc.features.last().unwrap().name.to_string();
+    run(&mut saved, "timeline.edit", json!({"feature": feature, "set": {"extent": {"distance": "4"}}}));
+    assert!((volume(&mut saved) - before - legacy_added - 1.0).abs() < 1e-6);
+    let mut resaved = Session::opened(solidcraft_doc::format::read(&saved.doc.to_json()).unwrap(), None);
+    assert!((volume(&mut resaved) - before - legacy_added - 1.0).abs() < 1e-6);
+}
+
+/// Format 103 followed cylinders but still used a level start on cones.
+fn reopen_before_axial_cone_start(s: &Session) -> Session {
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["format"] = json!("solidcraft/103");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    Session::opened(solidcraft_doc::format::read(&saved.to_string()).unwrap(), None)
+}
+
+/// The 0.74.0 release joined a 1 mm square boss at z = -4.5. Its overlap with
+/// the cone stays fixed as the flat top moves up. The second design adds 3 mm
+/// of boss height and a 1 mm tall pin sketched on that top.
+#[test]
+fn extrude_from_a_cone_saved_in_0_74_keeps_the_editable_boss_and_its_top_face() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
+    let original = 1_049.077_371_465;
+    for suffix in [".sc", "-design.json"] {
+        for design in ["issue", "pin"] {
+            let file = format!("cone-extrude-{design}-0.74.0{suffix}");
+            let mut s = Session::default();
+            let reply = run(&mut s, "doc.open", json!({"path": fixtures.join(&file)}));
+            assert_eq!(reply["errors"], 0, "{file}: {reply}");
+            let notes = s.settle_recheck(true);
+            assert_eq!(timeline_errors(&s), Vec::<String>::new(), "{file}: {notes:?}");
+            let opened = volume(&mut s);
+            let names: Vec<_> = s.model.results.iter().map(|r| r.name.as_str()).collect();
+            if design == "pin" {
+                assert_eq!(names, ["c", "cone", "s", "Boss", "OnTop", "Pin"], "{file}: {notes:?}");
+                let expected = original + 3.0 + PI * 0.2 * 0.2;
+                assert!((opened - expected).abs() < 1e-6, "{file}: {opened}");
+            } else {
+                assert_eq!(names, ["c", "cone", "s", "Boss"], "{file}: {notes:?}");
+                assert!((opened - original).abs() < 1e-6, "{file}: {opened}");
+                run(&mut s, "timeline.edit", json!({"feature": "Boss", "set": {"extent": {"distance": "4"}}}));
+                let added = volume(&mut s) - opened;
+                assert!((added - 2.0).abs() < 1e-6, "{file}: added {added} mm³");
+            }
+        }
+    }
 }
 
 fn extrude_from_cone_profile(top: i32, plane: Value, p0: [f64; 2], p1: [f64; 2]) -> Session {
@@ -12315,6 +12377,23 @@ fn extrude_from_a_cone_with_a_turned_and_shifted_axis() {
     assert!((body["volume_mm3"].as_f64().unwrap() - 2.0).abs() < 1e-6, "{body}");
     assert!((body["bbox"]["min"][0].as_f64().unwrap() - (20.0 - 29.0_f64.sqrt())).abs() < 1e-6, "{body}");
     assert!((body["bbox"]["max"][0].as_f64().unwrap() - (22.0 - 17.0_f64.sqrt())).abs() < 1e-6, "{body}");
+}
+
+/// A slope of 1 in 100 can defeat the section even though the square fits.
+#[test]
+fn extrude_from_a_cone_with_a_shallow_slope_does_not_blame_the_profile() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"base": [0,0,-0.5], "axis": [0,0,1], "radius": 50, "height": 0.5}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20,-1], "p1": [22,1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "from": [21,0,-0.21], "distance": 1, "operation": "new", "body_name": "Probe"}));
+    let warning = s.model.results.last().unwrap().warning.as_deref().unwrap_or_default();
+    if warning.contains("From Object starts on a plane") {
+        assert!(warning.contains("the full profile could not be swept from the cone"), "{warning}");
+    }
+    let (_, _, v) = z_span_and_volume(&mut s, "Probe");
+    assert!((v - 4.0).abs() < 1e-6, "{v}");
 }
 
 /// The transverse line through the profile centre meets both sides at x = ±4.5.

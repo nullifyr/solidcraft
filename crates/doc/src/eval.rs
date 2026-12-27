@@ -25164,6 +25164,30 @@ fn loft_end_draft(doc: &Document, st: &ModelState, sketch: u64) -> LoftEndDraft 
     LoftEndDraft::Angle(draft.unwrap_or(0.0))
 }
 
+/// Each line along the sweep must meet at most one point on the cone's single nappe.
+fn cone_from_is_axial(axis: Vec3, travel: Vec3, half_angle: f64) -> bool {
+    if !(half_angle > 0.0 && half_angle < std::f64::consts::FRAC_PI_2) {
+        return false;
+    }
+    if travel == axis || travel == -axis {
+        return true;
+    }
+    // A cosine alone cannot resolve a very narrow opening. Stay well inside it.
+    let (axis, travel) = (axis.into(), travel.into());
+    cad_geom::vector::directions_aligned(axis, travel, 1.0 - 1e-12, true)
+        && cad_geom::vector::length(cad_geom::vector::cross(axis, travel)) + 32.0 * f64::EPSILON < 0.25 * half_angle.det_sin()
+}
+
+#[cfg(test)]
+#[test]
+fn extrude_axial_from_direction_is_inside_the_cone_opening() {
+    let tilt = Vec3::new(1e-7, 0.0, 1.0).normalized().unwrap();
+    assert!(Vec3::Z.dot(tilt) > 1.0 - 1e-12);
+    assert!(!cone_from_is_axial(Vec3::Z, tilt, 1e-8));
+    assert!(cone_from_is_axial(Vec3::Z, tilt, 1e-3));
+    assert!(cone_from_is_axial(Vec3::Z, -Vec3::Z, 1e-8));
+}
+
 /// The tool bodies a feature adds or removes (extrude, revolve, primitives), in the current state.
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
@@ -25378,9 +25402,11 @@ fn feature_tools_with_constructor(
                 None
             } else if extent.from_curved_level {
                 Some("the design was saved before the start followed the curved face")
+            } else if extent.from_cone_level && matches!(curved_from, Some((_, _, kernel::FaceSurface::Cone { .. }))) {
+                Some("the design was saved before the start followed the cone")
             } else if curved_from.is_some_and(|(_, _, surface)| match surface {
                 kernel::FaceSurface::Cylinder { .. } => false,
-                kernel::FaceSurface::Cone { axis, .. } => !cad_geom::vector::directions_aligned(axis.vec().into(), n.into(), 1.0 - 1e-12, true),
+                kernel::FaceSurface::Cone { axis, half_angle, .. } => !cone_from_is_axial(axis.vec(), n, half_angle),
                 _ => true,
             }) {
                 Some("picked-side sections are not supported for this curved surface")
@@ -25644,6 +25670,7 @@ fn feature_tools_with_constructor(
                             DocError::Invalid(message) if message.ends_with("the profile reaches the cone axis") => {
                                 "the profile reaches the cone axis"
                             }
+                            _ if matches!(surface, kernel::FaceSurface::Cone { .. }) => "the full profile could not be swept from the cone",
                             _ => "the profile does not lie fully on the curved face",
                         };
                         append_warning(

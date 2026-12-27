@@ -1,0 +1,225 @@
+{
+  "format": "solidcraft/103",
+  "name": "issue-0.74.0-design",
+  "units": "mm",
+  "params": [],
+  "features": [
+    {
+      "id": 1,
+      "name": "c",
+      "suppressed": false,
+      "type": "sketch",
+      "plane": {
+        "type": "custom",
+        "plane": {
+          "origin": [0.0, 0.0, 0.0],
+          "x_dir": [1.0, 0.0, 0.0],
+          "y_dir": [-0.0, 0.0, 1.0]
+        }
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "l1.start",
+            "pos": [0.0, 0.0],
+            "fixed": false
+          },
+          {
+            "id": "l1.end",
+            "pos": [10.0, -10.0],
+            "fixed": false
+          },
+          {
+            "id": "l2.end",
+            "pos": [0.0, -10.0],
+            "fixed": false
+          },
+          {
+            "id": "l3.end",
+            "pos": [0.0, 0.0],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "id": "k1",
+            "type": "coincident",
+            "p": 0,
+            "q": 4
+          },
+          {
+            "id": "k2",
+            "type": "coincident",
+            "p": 0,
+            "q": 1
+          }
+        ],
+        "counters": {
+          "k": 2,
+          "l": 3
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "cone",
+      "suppressed": false,
+      "body_names": [
+        "B"
+      ],
+      "requested_body_names": [
+        "B"
+      ],
+      "param_names": [
+        "d1"
+      ],
+      "type": "revolve",
+      "sketch": 1,
+      "profiles": {
+        "type": "all"
+      },
+      "axis": {
+        "type": "line",
+        "origin": [0.0, 0.0, 0.0],
+        "dir": [0.0, 0.0, 1.0]
+      },
+      "angle": "360 deg",
+      "operation": "new_body",
+      "convention": "sketch_normal",
+      "join_profile_arcs": true,
+      "join_profile_curves": true
+    },
+    {
+      "id": 3,
+      "name": "s",
+      "suppressed": false,
+      "type": "sketch",
+      "plane": {
+        "type": "origin",
+        "name": "XY"
+      },
+      "sketch": {
+        "points": [
+          {
+            "id": "origin",
+            "pos": [0.0, 0.0],
+            "fixed": true
+          },
+          {
+            "id": "l1.start",
+            "pos": [4.0, -0.5],
+            "fixed": false
+          },
+          {
+            "id": "l1.end",
+            "pos": [5.0, -0.5],
+            "fixed": false
+          },
+          {
+            "id": "l2.end",
+            "pos": [5.0, 0.5],
+            "fixed": false
+          },
+          {
+            "id": "l3.end",
+            "pos": [4.0, 0.5],
+            "fixed": false
+          },
+          {
+            "id": "l4.end",
+            "pos": [4.0, -0.5],
+            "fixed": false
+          }
+        ],
+        "curves": [
+          {
+            "id": "l1",
+            "type": "line",
+            "a": 1,
+            "b": 2,
+            "construction": false
+          },
+          {
+            "id": "l2",
+            "type": "line",
+            "a": 2,
+            "b": 3,
+            "construction": false
+          },
+          {
+            "id": "l3",
+            "type": "line",
+            "a": 3,
+            "b": 4,
+            "construction": false
+          },
+          {
+            "id": "l4",
+            "type": "line",
+            "a": 4,
+            "b": 5,
+            "construction": false
+          }
+        ],
+        "constraints": [],
+        "counters": {
+          "l": 4
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Boss",
+      "suppressed": false,
+      "param_names": [
+        "d2"
+      ],
+      "face_names": [
+        "F2:side:l1"
+      ],
+      "name_kept_by": [],
+      "type": "extrude",
+      "sketch": 3,
+      "profiles": {
+        "type": "all"
+      },
+      "extent": {
+        "distance": "2",
+        "convention": "total_distance",
+        "direction": "positive",
+        "from": [4.5, 0.0, -4.5]
+      },
+      "operation": "join"
+    }
+  ],
+  "next_id": 5,
+  "next_component_color_index": 0
+}

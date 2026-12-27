@@ -3374,9 +3374,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.from_level") {
         keep_from_level_on_the_same_face(s, &f, &mut nf);
     }
-    if !sets_path(set, "extent.from_curved_level") {
-        keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
-    }
+    keep_curved_start_on_the_same_face(s, &f, &mut nf, !sets_path(set, "extent.from_curved_level"), !sets_path(set, "extent.from_cone_level"));
     keep_scale_thread_records(&f, &mut nf);
     keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
@@ -5576,11 +5574,18 @@ fn keep_to_snapped_face_on_the_same_pick(before: &Feature, after: &mut Feature) 
 }
 
 /// Keep an older curved start through edits that keep the same From face.
-fn keep_from_curved_level_on_the_same_face(s: &Session, before: &Feature, after: &mut Feature) {
+fn keep_curved_start_on_the_same_face(s: &Session, before: &Feature, after: &mut Feature, keep_curved: bool, keep_cone: bool) {
     let FeatureKind::Extrude { extent: was, .. } = &before.kind else { return };
-    let keep = was.from_curved_level && solidcraft_doc::same_extrude_from_face(&s.doc, &s.model.state_before(before.id), before, after);
+    let curved = keep_curved && was.from_curved_level;
+    let cone = keep_cone && was.from_cone_level;
+    let same = (curved || cone) && solidcraft_doc::same_extrude_from_face(&s.doc, &s.model.state_before(before.id), before, after);
     if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
-        extent.from_curved_level = keep;
+        if keep_curved {
+            extent.from_curved_level = curved && same;
+        }
+        if keep_cone {
+            extent.from_cone_level = cone && same;
+        }
     }
 }
 
@@ -6876,7 +6881,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         after.to_body_apart = before.to_body_apart;
     }
     keep_from_level_on_the_same_face(s, &old, &mut new);
-    keep_from_curved_level_on_the_same_face(s, &old, &mut new);
+    keep_curved_start_on_the_same_face(s, &old, &mut new, true, true);
     keep_scale_thread_records(&old, &mut new);
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);

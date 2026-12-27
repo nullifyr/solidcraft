@@ -3097,6 +3097,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         from_level: false,
         pick_clamped: false,
         from_curved_level: false,
+        from_cone_level: false,
         picked_placements: Vec::new(),
         one_sided_direction: None,
         to_ref,

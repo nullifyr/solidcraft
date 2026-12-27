@@ -891,6 +891,9 @@ pub struct Extent {
     /// Keep the level start used before From Object followed curved faces.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_curved_level: bool,
+    /// Keep the level start on a cone in designs saved before axial starts followed the cone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_cone_level: bool,
     /// A Join To Object leaves the body it runs to as its own body, joining only its targets.
     /// Unset, that body joins too, as every Join To Object did from format 40 (#6424) until the
     /// commands began putting it in the targets instead, where it can be seen and taken out:
