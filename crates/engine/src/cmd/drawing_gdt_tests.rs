@@ -3610,3 +3610,41 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
+
+#[test]
+fn choosing_iso_on_a_saved_069_drawing_switches_both_values_and_tolerances_to_commas() {
+    use solidcraft_doc::display_units::DecimalMarker::{Comma, Point};
+
+    let mut s = Session::default();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/asme-zone-strip-0.69.0.sc");
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "drawing.open", json!({"drawing": "Saved ASME"}));
+    {
+        let d = s.drawing("test").unwrap();
+        assert!(d.prints_as_saved);
+        assert_eq!(d.dimension_number_format("mm").marker, Point);
+        assert_eq!(d.decimal_marker(), Point);
+    }
+
+    let reply = run(&mut s, STANDARD, json!({"standard": "iso"}));
+    assert_eq!(reply["changed"], json!(true));
+    {
+        let d = s.drawing("test").unwrap();
+        assert!(!d.prints_as_saved);
+        assert!(!d.keep_iso_point);
+        assert_eq!(d.dimension_number_format("mm").marker, Comma);
+        assert_eq!(d.decimal_marker(), Comma);
+    }
+
+    // A drawing already left with ISO commas on plain values but prints_as_saved still set recovers on re-choosing ISO.
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    let recovered = run(&mut s, STANDARD, json!({"standard": "iso"}));
+    assert_eq!(recovered["changed"], json!(true));
+    let d = s.drawing("test").unwrap();
+    assert!(!d.prints_as_saved);
+    assert_eq!(d.decimal_marker(), Comma);
+}

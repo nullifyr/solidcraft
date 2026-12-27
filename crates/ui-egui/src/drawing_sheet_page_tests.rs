@@ -11942,6 +11942,32 @@ fn choosing_iso_again_releases_an_older_drawings_decimal_point() {
     assert_eq!(profile(&h), "iso_decimal_point");
 }
 
+#[test]
+fn choosing_iso_again_releases_an_older_drawings_saved_print_flag() {
+    use solidcraft_engine::doc::display_units::DecimalMarker::{Comma, Point};
+
+    let (mut h, _) = plate_sheet();
+    h.app.run("drawing.gdt.standard", json!({"standard": "iso"})).unwrap();
+    h.app
+        .session
+        .edit_drawing("drawing.gdt.standard", |d| {
+            d.prints_as_saved = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+    h.frames(4);
+    let marker = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().decimal_marker();
+    assert_eq!(marker(&h), Point);
+    crate::test_support::click(&mut h, "drawing:gdt:standard");
+    crate::test_support::click(&mut h, "drawing:gdt:standard:iso");
+    assert_eq!(marker(&h), Comma);
+    let steps = h.app.session.undo.len();
+    crate::test_support::click(&mut h, "drawing:gdt:standard");
+    crate::test_support::click(&mut h, "drawing:gdt:standard:iso");
+    assert_eq!(h.app.session.undo.len(), steps);
+}
+
 /// #36403: a drawing saved with ASME by 0.69.0 keeps its old border. Choosing ASME again in the
 /// frame tool's panel gives its sheets ASME's zones; once they have them, the same choice changes
 /// nothing.

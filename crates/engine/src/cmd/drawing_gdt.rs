@@ -531,7 +531,14 @@ fn datum_reply(s: &Session, d: &Drawing, id: u64) -> Result<DatumResult> {
 fn standard(s: &mut Session, p: &Value) -> Result<Value> {
     let wanted = crate::schema::read::<StandardParams>(STANDARD, p)?.standard.0;
     let record = s.drawing(STANDARD)?;
-    let changed = record.gdt_standard != Some(wanted) || record.keep_iso_point || record.keeps_saved_zones();
+    let clears_saved_print = record.prints_as_saved && {
+        let mut preview = (**record).clone();
+        preview.gdt_standard = Some(wanted);
+        preview.keep_iso_point = false;
+        preview.prints_as_saved = false;
+        preview.drafting_profile().number.marker == solidcraft_doc::display_units::DecimalMarker::Comma
+    };
+    let changed = record.gdt_standard != Some(wanted) || record.keep_iso_point || record.keeps_saved_zones() || clears_saved_print;
     let refused = |d: &Drawing| -> Vec<u64> {
         d.gdt_findings().into_iter().filter_map(|f| if let Attention::InvalidFrame { frame, .. } = f { Some(frame) } else { None }).collect()
     };
@@ -540,6 +547,9 @@ fn standard(s: &mut Session, p: &Value) -> Result<Value> {
         s.edit_drawing(STANDARD, |d| {
             d.gdt_standard = Some(wanted);
             d.keep_iso_point = false;
+            if clears_saved_print {
+                d.prints_as_saved = false;
+            }
             d.use_profile_zones();
             Ok(())
         })?;

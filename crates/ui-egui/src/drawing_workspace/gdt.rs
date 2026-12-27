@@ -573,7 +573,9 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         Kind::Frame => None,
     };
     let naming = own.as_ref().map_or(0, |old| app.session.drawing("drawing.inspect").map(|d| d.frames_naming(old).len()).unwrap_or(0));
-    let reapply_standard = app.session.drawing("drawing.inspect").is_ok_and(|d| d.keep_iso_point || d.keeps_saved_zones());
+    let reapply_standard = app.session.drawing("drawing.inspect").is_ok_and(|d| {
+        d.keep_iso_point || d.keeps_saved_zones() || (d.prints_as_saved && d.drafting_profile().number.marker == DecimalMarker::Comma)
+    });
     let given = Given { standard, letters: &letters, own, naming, on_model: false, reapply_standard };
     let mut action = None;
     let mut chosen = None;
